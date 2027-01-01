@@ -820,6 +820,19 @@ let mut sym_tname = [""]
 let mut sym_mut = [0]
 let mut sym_prev = [0]
 let mut nsyms = 0
+// infer()/expr_type_name() results are memoized per node, tagged
+// with this version. It is bumped whenever the scope or the
+// visible-global set changes (sym_add, scope truncation,
+// globals_visible), so a cached type is only reused under the
+// scope it was computed in. Within one expression the scope is
+// fixed, which turns the repeated subtree walks of check_expr /
+// gen_expr on a deep chain (infer at every level of a left-deep
+// binop tree) from quadratic to linear.
+let mut infer_ver = 1
+let mut infer_cache_ty = []
+let mut infer_cache_ver = []
+let mut etn_cache = [""] // dummy at 0; node idx lives at idx + 1
+let mut etn_cache_ver = [0]
 
 let mut g_name = [""]
 let mut g_ty = [0]
@@ -947,6 +960,7 @@ fn local_find(name: string) -> int {
 }
 
 fn locals_truncate(saved: int) {
+    infer_ver += 1
     while nsyms > saved {
         map_set(sym_idx, sym_name[nsyms], sym_prev[nsyms])
         nsyms -= 1
@@ -954,6 +968,7 @@ fn locals_truncate(saved: int) {
 }
 
 fn sym_add(name: string, ty: int, tname: string, mut_flag: int) {
+    infer_ver += 1
     let prev = local_find(name)
     nsyms += 1
     if nsyms == len(sym_name) {
@@ -1114,6 +1129,23 @@ fn builtin_ret(name: string) -> int {
 }
 
 fn infer(idx: int) -> int {
+    while len(infer_cache_ty) <= idx {
+        push(infer_cache_ty, 0)
+        push(infer_cache_ver, 0)
+    }
+    if infer_cache_ver[idx] == infer_ver {
+        return infer_cache_ty[idx]
+    }
+    let ty = infer_inner(idx)
+    // Tag with the version at completion: computing a match pushes
+    // and pops its binder (bumping the version), and the result is
+    // still the node's lexical type once that scope is restored.
+    infer_cache_ty[idx] = ty
+    infer_cache_ver[idx] = infer_ver
+    return ty
+}
+
+fn infer_inner(idx: int) -> int {
     let kind = nkind[idx]
     if kind == "int" {
         return 0
@@ -1460,6 +1492,20 @@ fn is_reserved(name: string) -> bool {
 // Name of the struct/enum type of an expression, or "" if none.
 // Identity matters: a Color is not a Shape even though both are enums.
 fn expr_type_name(idx: int) -> string {
+    while len(etn_cache) <= idx + 1 {
+        push(etn_cache, "")
+        push(etn_cache_ver, 0)
+    }
+    if etn_cache_ver[idx + 1] == infer_ver {
+        return etn_cache[idx + 1]
+    }
+    let name = expr_type_name_inner(idx)
+    etn_cache[idx + 1] = name
+    etn_cache_ver[idx + 1] = infer_ver
+    return name
+}
+
+fn expr_type_name_inner(idx: int) -> string {
     let kind = nkind[idx]
     if kind == "ident" {
         let li = local_find(ntext[idx])
@@ -2822,52 +2868,102 @@ fn block_returns(idx: int) -> bool {
 // initializer must not touch a global that is not initialized yet
 // (index >= init_current), directly or through further calls. Locals,
 // parameters, loop variables and match binders shadow globals.
+//
+// Two things keep this walk near-linear. First, a function verified
+// safe for one initializer is safe for every later one (init_current
+// only grows, so the forbidden set only shrinks): init_cache_at[fn]
+// records the init_current it was verified at (0 = unverified,
+// -1 = currently being walked), and a later call skips the walk.
+// Without this, G globals each calling a hub that calls H helpers
+// re-walked the hub G times, and the old visited-list scan made each
+// of those walks quadratic in H -- cubic overall. The cache also
+// records how deep the walk went (init_cache_depth), so skipping it
+// still reports the same nesting-too-deep error a real walk would.
+// A walk that cut a recursive cycle short (init_cuts changed) is not
+// cached: its depth, and the part of the cycle it skipped, depended
+// on the caller already being on the stack.
+// Second, the shadow scope is a hash index (name -> newest scope
+// entry, with a prev link per entry so truncation restores the
+// outer binding), not a list scanned per identifier. Entries at or
+// below init_scope_base belong to the caller and are invisible
+// inside a callee; keeping them in place (instead of overwriting
+// them with the callee's parameters, as the old array did) also
+// means the caller's scope is intact when the callee returns.
 let mut init_prog = -1
 let mut init_current = 0
 let mut init_depth = 0
-let mut init_visited = [0]
-let mut init_nvisited = 0
+let mut init_max_depth = 0
+let mut init_cuts = 0
+let mut init_cache_at = []
+let mut init_cache_depth = []
 let mut init_scope = [""]
+let mut init_scope_prev = [0]
+let mut init_scope_idx = map_new()
 let mut init_nscope = 0
-let mut init_frame_base = 0 // scope entries at or below this belong to callers
+let mut init_scope_base = 0
+
+fn init_depth_die() {
+    eprint("error: expression nesting too deep")
+    exit(1)
+}
 
 fn init_scope_push(name: string) {
     init_nscope += 1
     if init_nscope == len(init_scope) {
         push(init_scope, name)
+        push(init_scope_prev, 0)
     } else {
         init_scope[init_nscope] = name
+    }
+    let mut prev = 0
+    if map_has(init_scope_idx, name) {
+        prev = map_get(init_scope_idx, name)
+    }
+    init_scope_prev[init_nscope] = prev
+    map_set(init_scope_idx, name, init_nscope)
+}
+
+fn init_scope_truncate(saved: int) {
+    while init_nscope > saved {
+        map_set(init_scope_idx, init_scope[init_nscope],
+                init_scope_prev[init_nscope])
+        init_nscope -= 1
     }
 }
 
 fn init_in_scope(name: string) -> bool {
-    let mut i = init_frame_base + 1
-    while i <= init_nscope {
-        if init_scope[i] == name {
-            return true
-        }
-        i += 1
+    if map_has(init_scope_idx, name) {
+        return map_get(init_scope_idx, name) > init_scope_base
     }
     return false
 }
 
 fn init_walk_fn(fn_idx: int) {
-    let mut i = 1
-    while i <= init_nvisited {
-        if init_visited[i] == fn_idx {
-            return
+    while len(init_cache_at) <= fn_idx {
+        push(init_cache_at, 0)
+        push(init_cache_depth, 0)
+    }
+    let cached = init_cache_at[fn_idx]
+    if cached > 0 && cached <= init_current {
+        if init_depth + init_cache_depth[fn_idx] > 4096 {
+            init_depth_die()
         }
-        i += 1
+        if init_depth + init_cache_depth[fn_idx] > init_max_depth {
+            init_max_depth = init_depth + init_cache_depth[fn_idx]
+        }
+        return
     }
-    init_nvisited += 1
-    if init_nvisited == len(init_visited) {
-        push(init_visited, fn_idx)
-    } else {
-        init_visited[init_nvisited] = fn_idx
+    if cached < 0 {
+        init_cuts += 1
+        return
     }
-    let saved = init_nscope
-    let saved_base = init_frame_base
-    init_frame_base = saved
+    init_cache_at[fn_idx] = -1
+    let entry_depth = init_depth
+    let saved_max = init_max_depth
+    init_max_depth = init_depth
+    let cuts0 = init_cuts
+    let saved_base = init_scope_base
+    init_scope_base = init_nscope
     let mut p = nchild[fn_idx]
     while p >= 0 {
         if nkind[p] == "param" && ntext[p] != "->" {
@@ -2882,8 +2978,18 @@ fn init_walk_fn(fn_idx: int) {
         }
         p = nnext[p]
     }
-    init_nscope = saved
-    init_frame_base = saved_base
+    init_scope_truncate(init_scope_base)
+    init_scope_base = saved_base
+    let excursion = init_max_depth - entry_depth
+    if saved_max > init_max_depth {
+        init_max_depth = saved_max
+    }
+    if init_cuts == cuts0 {
+        init_cache_at[fn_idx] = init_current
+        init_cache_depth[fn_idx] = excursion
+    } else {
+        init_cache_at[fn_idx] = 0
+    }
 }
 
 fn init_walk(idx: int) {
@@ -2892,8 +2998,10 @@ fn init_walk(idx: int) {
     }
     init_depth += 1
     if init_depth > 4096 { // call chains count here, not just nesting
-        eprint("error: expression nesting too deep")
-        exit(1)
+        init_depth_die()
+    }
+    if init_depth > init_max_depth {
+        init_max_depth = init_depth
     }
     let kind = nkind[idx]
     if kind == "ident" {
@@ -2934,7 +3042,7 @@ fn init_walk(idx: int) {
                 }
             }
             init_walk(nnext[pat])
-            init_nscope = saved
+            init_scope_truncate(saved)
             arm = nnext[arm]
         }
     } else if kind == "let" {
@@ -2947,12 +3055,13 @@ fn init_walk(idx: int) {
             init_walk(c)
             c = nnext[c]
         }
-        init_nscope = saved
+        init_scope_truncate(saved)
     } else if kind == "for" {
         let saved = init_nscope
         init_walk(child_at(idx, 0))
         init_scope_push(ntext[idx])
         init_walk(child_at(idx, 1))
+        init_scope_truncate(saved)
         init_nscope = saved
     } else if kind == "lambda" {
         // Lambdas are not supported yet and check_expr rejects them
@@ -2979,13 +3088,16 @@ fn check_global_init_reach(prog: int, init: int, gi: int) {
     init_prog = prog
     init_current = gi
     init_depth = 0
-    init_nvisited = 0
-    init_nscope = 0
-    init_frame_base = 0
+    init_max_depth = 0
+    init_cuts = 0
+    init_scope_truncate(0)
+    init_scope_base = 0
     init_walk(init)
 }
 
 fn check_program(prog: int) {
+    init_cache_at = []
+    init_cache_depth = []
     globals_visible = 0
     locals_truncate(0)
     let mut c = nchild[prog]
@@ -3148,12 +3260,14 @@ fn check_program(prog: int) {
             }
             locals_truncate(0)
             globals_visible = gi - 1
+            infer_ver += 1
             check_expr(nchild[c])
             if infer(nchild[c]) == 4 {
                 check_die("cannot bind a void value to", ntext[c])
             }
             check_global_init_reach(prog, nchild[c], gi)
             g_ty[gi] = infer(nchild[c])
+            infer_ver += 1 // a global's type just became known
             let tn = expr_type_name(nchild[c])
             if tn != "" {
                 g_tname[gi] = tn
@@ -3167,6 +3281,7 @@ fn check_program(prog: int) {
         if nkind[c] == "fn" {
             locals_truncate(0)
             globals_visible = len(g_name) - 1
+            infer_ver += 1
             cur_ret_ty = 5
             cur_ret_name = ""
             let fi = fn_find(ntext[c])
