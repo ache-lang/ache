@@ -48,9 +48,9 @@ cc -O2 -Wall -Wextra -Werror -o "$SEED" seed/ache.c
 # is_builtin_name, is_reserved in check.ache and emit.ache). Adding a
 # builtin to fewer than all three must fail here, not drift silently.
 # (Prelude byte-identity is already locked by emit_diff below.)
-awk '/static int is_builtin_name/,/^}/' seed/ache.c | grep -o '"[a-z_][a-z_0-9]*"' | tr -d '"' | sort > "$T/ache-names-seed.txt"
-awk '/fn is_reserved/,/^}/' compiler/check.ache | grep -o '"[a-z_][a-z_0-9]*"' | tr -d '"' | sort > "$T/ache-names-check.txt"
-awk '/fn is_reserved/,/^}/' compiler/emit.ache | grep -o '"[a-z_][a-z_0-9]*"' | tr -d '"' | sort > "$T/ache-names-emit.txt"
+awk '/static const char \*builtin_names/,/^};/' seed/ache.c | grep -o '"[a-z_][a-z_0-9]*"' | tr -d '"' | sort > "$T/ache-names-seed.txt"
+awk '/^let builtin_names/,/\]$/' compiler/check.ache | grep -o '"[a-z_][a-z_0-9]*"' | tr -d '"' | sort > "$T/ache-names-check.txt"
+awk '/^let builtin_names/,/\]$/' compiler/emit.ache | grep -o '"[a-z_][a-z_0-9]*"' | tr -d '"' | sort > "$T/ache-names-emit.txt"
 diff "$T/ache-names-seed.txt" "$T/ache-names-check.txt" || { echo "FAIL builtin names drift: seed vs check.ache"; exit 1; }
 diff "$T/ache-names-seed.txt" "$T/ache-names-emit.txt" || { echo "FAIL builtin names drift: seed vs emit.ache"; exit 1; }
 [ -z "$(uniq -d "$T/ache-names-seed.txt")" ] || { echo "FAIL duplicate builtin name"; exit 1; }
@@ -3927,4 +3927,41 @@ if [ "${ACHE_NATIVE:-}" = "1" ]; then
 else
     echo "SKIP native suite (set ACHE_NATIVE=1 to run)"
 fi
+# --- diagnostics regression block (rebased onto 1bd0201) ---
+# Diagnostic quality: a name that resolves to nothing suggests the
+# closest in-scope name, count/type mismatches name both sides, a
+# non-exhaustive match lists the missing variants, and top-level
+# registration errors carry a position. check_diff above already
+# locks seed and Ache stderr byte for byte; these pin the wording.
+diag() {
+    printf '%s\n' "$2" > $T/ache-diag.ache
+    rc=0; $TO "$SEED" check $T/ache-diag.ache > /dev/null 2> $T/ache-diag.err || rc=$?
+    [ $rc -eq 1 ] || { echo "FAIL diag rc=$rc: $1"; exit 1; }
+    grep -qF "$3" $T/ache-diag.err || { echo "FAIL diag: $1"; cat $T/ache-diag.err; exit 1; }
+    check_diff $T/ache-diag.ache
+}
+diag "undefined name suggestion" 'fn main() { let total = 1 print(totla) }' "undefined name 'totla' (did you mean 'total'?)"
+diag "undefined name no suggestion" 'fn main() { print(zzzz) }' "undefined name 'zzzz'"
+diag "undefined function suggestion" 'fn helper(x: int) -> int { return x } fn main() { print(helpr(1)) }' "undefined function 'helpr' (did you mean 'helper'?)"
+diag "builtin suggestion" 'fn main() { prnt(1) }' "undefined function 'prnt' (did you mean 'print'?)"
+diag "unknown type suggestion" 'fn f(x: itn) -> int { return 1 } fn main() { print(f(1)) }' "unknown type 'itn' (did you mean 'int'?)"
+diag "unknown field suggestion" 'struct Point { x: int, y: int } fn main() { let p = Point(1, 2) print(p.xx) }' "struct has no field 'xx' (did you mean 'x'?)"
+diag "unknown variant suggestion" 'enum Color { Red, Green } fn main() { let c = Color.Gren }' "unknown variant 'Gren' (did you mean 'Green'?)"
+diag "argument count" 'fn add(a: int, b: int) -> int { return a + b } fn main() { print(add(1)) }' "wrong argument count for 'add' (expected 2, got 1)"
+diag "builtin argument count" 'fn main() { print(len("a", "b")) }' "wrong argument count for 'len' (expected 1, got 2)"
+diag "field count" 'struct P { x: int, y: int } fn main() { let p = P(1) print(p.x) }' "wrong field count for 'P' (expected 2, got 1)"
+diag "argument type" 'fn f(x: int) -> int { return x } fn main() { print(f("s")) }' "argument type mismatch in call to 'f' (expected int, got string)"
+diag "argument struct identity" 'struct P { x: int } struct Q { x: int } fn f(p: P) -> int { return p.x } fn main() { print(f(Q(1))) }' "argument type mismatch in call to 'f' (expected P, got Q)"
+diag "return type" 'fn f() -> int { return "s" } fn main() { print(f()) }' "return type mismatch in 'return' (expected int, got string)"
+diag "assignment type" 'fn main() { let mut x = 1 x = "s" print(x) }' "assignment type mismatch with '=' (expected int, got string)"
+diag "field type" 'struct P { x: int } fn main() { let p = P("s") print(p.x) }' "field type mismatch in construction of 'P' (expected int, got string)"
+diag "variant payload type" 'enum E { A(int), B } fn main() { let e = E.A("s") }' "variant payload type mismatch: 'A' (expected int, got string)"
+diag "if condition type" 'fn main() { if 1 { print(1) } }' "if condition must be bool in 'if' (got int)"
+diag "match missing variants" 'enum E { A(int), B, C } fn main() { let e = E.B print(match e { E.A(v) => v }) }' "match is not exhaustive, missing variants of 'E' (missing: B, C)"
+diag "duplicate function position" 'fn f() -> int { return 1 }
+fn f() -> int { return 2 }
+fn main() { print(f()) }' "error 2:5: duplicate function 'f'"
+diag "duplicate field position" 'struct P { x: int, x: string } fn main() { print(1) }' "error 1:21: duplicate field 'x' in 'P'"
+diag "unknown type position" 'struct P { x: itn } fn main() { print(1) }' "error 1:19: unknown type 'itn' (did you mean 'int'?)"
+
 echo "ALL TESTS PASS"
