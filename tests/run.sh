@@ -3927,4 +3927,89 @@ if [ "${ACHE_NATIVE:-}" = "1" ]; then
 else
     echo "SKIP native suite (set ACHE_NATIVE=1 to run)"
 fi
+# --- quadratic regression block (rebased onto 1bd0201) ---
+# the global-initializer walk caches verified functions and hashes
+# its shadow scope: 2000 globals each initializing through a hub that
+# calls 2000 helpers used to re-walk the hub per global with a
+# visited-list scan per helper (cubic); it is near-linear now, and a
+# later global touched through the hub is still rejected
+awk 'BEGIN { for (i = 0; i < 2000; i++) printf "fn h%d() -> int { return %d }\n", i, i;
+             printf "fn hub() -> int { let mut s = 0";
+             for (i = 0; i < 2000; i++) printf " s += h%d()", i;
+             print " return s }";
+             for (i = 0; i < 2000; i++) printf "let g%d = hub()\n", i;
+             print "fn main() { print(g0) }" }' > $T/ache-inithub.ache
+$TO "$SEED" check $T/ache-inithub.ache > /dev/null
+check_diff $T/ache-inithub.ache
+emit_diff $T/ache-inithub.ache
+printf 'let a = hub()\nlet b = 2\nfn hub() -> int { return b }\nfn main() { print(a) }\n' > $T/ache-initbad.ache
+rc=0; $TO "$SEED" check $T/ache-initbad.ache > /dev/null 2>&1 || rc=$?
+[ $rc -eq 1 ] || { echo "FAIL init hub later global rc=$rc"; exit 1; }
+check_diff $T/ache-initbad.ache
+# a local shadowing a later global stays in scope after a call from
+# the initializer walk (the callee parameters used to overwrite the
+# caller scope slots, rejecting all three of these)
+printf 'let g0 = hub()\nlet v1 = 99\nfn helper(x: int) -> int { return x }\nfn hub() -> int { let v1 = 5 let a = helper(1) return v1 + a }\nfn main() { print(g0) }\n' > $T/ache-initscope.ache
+"$SEED" emit-c $T/ache-initscope.ache > $T/ache-initscope.c
+cc -O2 -Wall -Wextra -Werror -o $T/ache-initscope $T/ache-initscope.c
+[ "$($T/ache-initscope)" = "6" ] || { echo "FAIL init scope after call"; exit 1; }
+check_diff $T/ache-initscope.ache
+emit_diff $T/ache-initscope.ache
+printf 'let a = hub()\nlet v = 99\nenum E { A(int), B }\nfn helper(x: int) -> int { return x }\nfn hub() -> int { return match E.A(7) { E.A(v) => helper(1) + v, _ => 0 } }\nfn main() { print(a) }\n' > $T/ache-initbinder.ache
+check_diff $T/ache-initbinder.ache
+emit_diff $T/ache-initbinder.ache
+printf 'let a = hub(3)\nlet v = 99\nfn helper(x: int) -> int { return x }\nfn hub(v: int) -> int { let b = helper(1) return v + b }\nfn main() { print(a) }\n' > $T/ache-initparam.ache
+check_diff $T/ache-initparam.ache
+emit_diff $T/ache-initparam.ache
+# mutually recursive initializers: safe ones pass from several
+# globals, one touching a later global is still rejected
+printf 'let a = f(2)\nlet b = f(3)\nfn f(n: int) -> int { if n <= 0 { return 1 } return g(n - 1) }\nfn g(n: int) -> int { if n <= 0 { return 2 } return f(n - 1) }\nfn main() { print(a + b) }\n' > $T/ache-initcycle.ache
+check_diff $T/ache-initcycle.ache
+emit_diff $T/ache-initcycle.ache
+printf 'let a = f(1)\nlet z = 9\nfn f(n: int) -> int { if n <= 0 { return z } return g(n - 1) }\nfn g(n: int) -> int { return f(n - 1) }\nfn main() { print(a) }\n' > $T/ache-initcyclebad.ache
+rc=0; $TO "$SEED" check $T/ache-initcyclebad.ache > /dev/null 2>&1 || rc=$?
+[ $rc -eq 1 ] || { echo "FAIL init cycle later global rc=$rc"; exit 1; }
+check_diff $T/ache-initcyclebad.ache
+# skipping a verified function still counts its walk depth: hub is
+# verified from the first global, then reached again under a deep
+# call chain from the second, past the nesting limit
+awk 'BEGIN { print "let a = hub()"; print "let b = d0()";
+             print "fn hub() -> int { return h0() }";
+             for (i = 0; i < 1000; i++) printf "fn h%d() -> int { return h%d() }\n", i, i + 1;
+             print "fn h1000() -> int { return 1 }";
+             for (i = 0; i < 500; i++) printf "fn d%d() -> int { return d%d() }\n", i, i + 1;
+             print "fn d500() -> int { return hub() }";
+             print "fn main() { print(a + b) }" }' > $T/ache-initdepth.ache
+rc=0; $TO "$SEED" check $T/ache-initdepth.ache > /dev/null 2>&1 || rc=$?
+[ $rc -eq 1 ] || { echo "FAIL init cached depth rc=$rc"; exit 1; }
+check_diff $T/ache-initdepth.ache
+# the initializer shadow scope is hash-indexed, not scanned per
+# identifier: 30000 lets shadowing later globals, then 30000
+# references to the last one (the worst case for a forward scan)
+awk 'BEGIN { print "let g0 = hub()";
+             for (i = 0; i < 30000; i++) printf "let v%d = %d\n", i, i;
+             printf "fn hub() -> int {";
+             for (i = 0; i < 30000; i++) printf " let v%d = %d", i, i;
+             printf " let mut s = 0";
+             for (i = 0; i < 30000; i++) printf " s += v29999";
+             print " return s }";
+             print "fn main() { print(g0) }" }' > $T/ache-initscopebig.ache
+$TO "$SEED" check $T/ache-initscopebig.ache > /dev/null
+check_diff $T/ache-initscopebig.ache
+# infer/expr_type_name/effect results are memoized per node: 200
+# arguments that are each a 400-term chain used to re-walk every
+# subtree at every level (quadratic in the chain depth)
+awk 'BEGIN { printf "fn f(";
+             for (i = 0; i < 200; i++) printf "%sp%d: int", (i ? ", " : ""), i;
+             print ") -> int { return p0 }";
+             printf "fn main() { let x = 1 print(f(";
+             for (a = 0; a < 200; a++) {
+                 printf "%s", (a ? ", " : "");
+                 for (i = 0; i < 400; i++) printf "%sx", (i ? "+" : "");
+             }
+             print ")) }" }' > $T/ache-widechain.ache
+$TO "$SEED" check $T/ache-widechain.ache > /dev/null
+check_diff $T/ache-widechain.ache
+emit_diff $T/ache-widechain.ache
+
 echo "ALL TESTS PASS"
