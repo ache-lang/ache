@@ -542,9 +542,19 @@ static Sym *global_syms; static int nglobal_syms, global_syms_cap;
    globals. Everywhere else all globals are visible. */
 static int globals_visible;
 static void locals_truncate(int saved);
+/* infer()/expr_type_name() results are memoized per node, tagged with
+   this version. It is bumped whenever the scope or the visible-global
+   set changes (sym_add, scope truncation via locals_truncate,
+   globals_visible), so a cached type is only reused under the scope
+   it was computed in. Within one expression the scope is fixed, which
+   turns the repeated subtree walks of check_expr/gen_expr on a deep
+   chain (infer at every level of a left-deep binop tree) from
+   quadratic to linear. */
+static int infer_ver = 1;
 static void reset_locals(void) {
     locals_truncate(0);
     globals_visible = nglobal_syms;
+    infer_ver++;
 }
 static Sym *fn_syms; static int nfn_syms, fn_syms_cap;
 static void sym_add(Sym **tab, int *n, int *cap, const char *s, size_t len, int ty) {
@@ -554,6 +564,7 @@ static void sym_add(Sym **tab, int *n, int *cap, const char *s, size_t len, int 
         if (!*tab) { fprintf(stderr, "out of memory\n"); exit(1); }
     }
     (*tab)[*n] = (Sym){s, len, ty, 0, 0, 0, 0, 0, 0, 0}; (*n)++;
+    infer_ver++;
 }
 /* Hash index over the local scope, so looking up a local stays
    near-constant as a function grows (scanning the scope backwards
@@ -625,6 +636,7 @@ static void local_add(const char *s, size_t n, int ty) {
     local_buckets[j] = nsyms;
 }
 static void locals_truncate(int saved) {
+    infer_ver++;
     while (nsyms > saved) {
         nsyms--;
         size_t j = local_hash(syms[nsyms].name, syms[nsyms].n) &
@@ -767,7 +779,28 @@ static void cg_die(const char *what, int idx) {
 }
 static const char *expr_type_name(int idx, size_t *out_n);
 static int lookup_mutable(const char *s, size_t n);
+static int *infer_cache_ty, *infer_cache_ver, infer_cache_cap;
+static int infer_inner(int idx);
 static int infer(int idx) {
+    if (idx >= infer_cache_cap) {
+        int cap = infer_cache_cap ? infer_cache_cap : 256;
+        while (cap <= idx) cap *= 2;
+        infer_cache_ty = realloc(infer_cache_ty, cap * sizeof(int));
+        infer_cache_ver = realloc(infer_cache_ver, cap * sizeof(int));
+        if (!infer_cache_ty || !infer_cache_ver) exit(1);
+        for (int i = infer_cache_cap; i < cap; i++) infer_cache_ver[i] = 0;
+        infer_cache_cap = cap;
+    }
+    if (infer_cache_ver[idx] == infer_ver) return infer_cache_ty[idx];
+    int ty = infer_inner(idx);
+    /* Tag with the version at completion: computing a match pushes
+       and pops its binder (bumping the version), and the result is
+       still the node's lexical type once that scope is restored. */
+    infer_cache_ty[idx] = ty;
+    infer_cache_ver[idx] = infer_ver;
+    return ty;
+}
+static int infer_inner(int idx) {
     Node *nd = &nodes[idx];
     switch (nd->kind) {
         case N_INT: return TY_INT;
@@ -974,7 +1007,28 @@ static void gen_expr(int idx);
    subexpression has an effect (a call, an assignment, an index, or
    a trapping operator) and at least one other reads or effects
    something. Pure literal neighbours need no temporaries. */
+static signed char *effect_cache, *observable_cache;
+static int effect_cache_cap;
+static void effect_cache_ensure(int idx) {
+    if (idx < effect_cache_cap) return;
+    int cap = effect_cache_cap ? effect_cache_cap : 256;
+    while (cap <= idx) cap *= 2;
+    effect_cache = realloc(effect_cache, cap);
+    observable_cache = realloc(observable_cache, cap);
+    if (!effect_cache || !observable_cache) exit(1);
+    for (int i = effect_cache_cap; i < cap; i++)
+        effect_cache[i] = observable_cache[i] = -1;
+    effect_cache_cap = cap;
+}
+static int expr_has_effect_inner(int idx);
 static int expr_has_effect(int idx) {
+    effect_cache_ensure(idx);
+    if (effect_cache[idx] >= 0) return effect_cache[idx];
+    int r = expr_has_effect_inner(idx);
+    effect_cache[idx] = (signed char)r;
+    return r;
+}
+static int expr_has_effect_inner(int idx) {
     Node *nd = &nodes[idx];
     if (nd->kind == N_CALL || nd->kind == N_INDEX) return 1;
     if (nd->kind == N_BIN &&
@@ -987,7 +1041,15 @@ static int expr_has_effect(int idx) {
         if (expr_has_effect(c)) return 1;
     return 0;
 }
+static int expr_observable_inner(int idx);
 static int expr_observable(int idx) {
+    effect_cache_ensure(idx);
+    if (observable_cache[idx] >= 0) return observable_cache[idx];
+    int r = expr_observable_inner(idx);
+    observable_cache[idx] = (signed char)r;
+    return r;
+}
+static int expr_observable_inner(int idx) {
     Node *nd = &nodes[idx];
     if (nd->kind == N_INT || nd->kind == N_FLOAT ||
         nd->kind == N_STRING || nd->kind == N_BOOL || nd->kind == N_NIL)
@@ -1844,7 +1906,7 @@ static void check_block(int idx) {
 }
 /* Name of the struct/enum type of an expression, or NULL. Identity
    matters: a Color is not a Shape even though both are TY_ENUM. */
-static const char *expr_type_name(int idx, size_t *out_n) {
+static const char *expr_type_name_inner(int idx, size_t *out_n) {
     Node *nd = &nodes[idx];
     *out_n = 0;
     if (nd->kind == N_IDENT) {
@@ -1891,6 +1953,30 @@ static const char *expr_type_name(int idx, size_t *out_n) {
         if (arm >= 0) return expr_type_name(nodes[nodes[arm].child].next, out_n);
     }
     return 0;
+}
+static const char **etn_cache_name;
+static size_t *etn_cache_n;
+static int *etn_cache_ver, etn_cache_cap;
+static const char *expr_type_name(int idx, size_t *out_n) {
+    if (idx >= etn_cache_cap) {
+        int cap = etn_cache_cap ? etn_cache_cap : 256;
+        while (cap <= idx) cap *= 2;
+        etn_cache_name = realloc(etn_cache_name, cap * sizeof(char*));
+        etn_cache_n = realloc(etn_cache_n, cap * sizeof(size_t));
+        etn_cache_ver = realloc(etn_cache_ver, cap * sizeof(int));
+        if (!etn_cache_name || !etn_cache_n || !etn_cache_ver) exit(1);
+        for (int i = etn_cache_cap; i < cap; i++) etn_cache_ver[i] = 0;
+        etn_cache_cap = cap;
+    }
+    if (etn_cache_ver[idx] == infer_ver) {
+        *out_n = etn_cache_n[idx];
+        return etn_cache_name[idx];
+    }
+    const char *name = expr_type_name_inner(idx, out_n);
+    etn_cache_name[idx] = name;
+    etn_cache_n[idx] = *out_n;
+    etn_cache_ver[idx] = infer_ver;
+    return name;
 }
 static void check_same_type_name(int expr, const char *want, size_t want_n, const char *what) {
     if (!want) return;
@@ -2855,57 +2941,157 @@ static int block_returns(int idx) {
 /* Global initializers run in source order, so a function called from an
    initializer must not touch a global that is not initialized yet
    (index >= init_current), directly or through further calls. Locals,
-   parameters, loop variables and match binders shadow globals. */
-static int init_prog, init_current, init_depth;
-static int *init_visited, init_nvisited, init_visited_cap;
+   parameters, loop variables and match binders shadow globals.
+
+   Two things keep this walk near-linear. First, a function verified
+   safe for one initializer is safe for every later one (init_current
+   only grows, so the forbidden set only shrinks): init_cache_at[fn]
+   records the init_current it was verified at (+1; 0 = unverified,
+   -1 = currently being walked), and a later call skips the walk.
+   Without this, G globals each calling a hub that calls H helpers
+   re-walked the hub G times, and the old visited-list scan made each
+   of those walks quadratic in H -- cubic overall. The cache also
+   records how deep the walk went (init_cache_depth), so skipping it
+   still reports the same nesting-too-deep error a real walk would.
+   A walk that cut a recursive cycle short (init_cuts changed) is not
+   cached: its depth, and the part of the cycle it skipped, depended
+   on the caller already being on the stack.
+   Second, the shadow scope is a hash index (name -> newest scope
+   entry, with a prev link per entry so truncation restores the
+   outer binding), not a list scanned per identifier. Entries below
+   init_scope_base belong to the caller and are invisible inside a
+   callee; keeping them in place (instead of overwriting them with
+   the callee's parameters, as the old array did) also means the
+   caller's scope is intact when the callee returns. */
+static int init_prog, init_current, init_depth, init_max_depth, init_cuts;
+static int *init_cache_at, *init_cache_depth, init_cache_cap;
 static const char **init_scope;
 static size_t *init_scope_n;
-static int init_nscope, init_scope_cap;
-static int init_frame_base; /* scope entries below this belong to callers */
+static int *init_scope_prev;
+static int init_nscope, init_scope_cap, init_scope_base;
+typedef struct { const char *s; size_t n; int idx; } InitScopeSlot;
+static InitScopeSlot *init_scope_tab;
+static int init_scope_tab_cap, init_scope_tab_used;
+static void init_depth_die(void) {
+    fprintf(stderr, "error: expression nesting too deep\n");
+    exit(1);
+}
+static size_t init_scope_hash(const char *s, size_t n) {
+    size_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+static InitScopeSlot *init_scope_slot(const char *s, size_t n, int insert) {
+    if (!init_scope_tab_cap) {
+        if (!insert) return 0;
+        init_scope_tab_cap = 64;
+        init_scope_tab = calloc(init_scope_tab_cap, sizeof(InitScopeSlot));
+        if (!init_scope_tab) exit(1);
+    }
+    if (insert && (init_scope_tab_used + 1) * 2 > init_scope_tab_cap) {
+        int ocap = init_scope_tab_cap;
+        InitScopeSlot *otab = init_scope_tab;
+        init_scope_tab_cap *= 2;
+        init_scope_tab = calloc(init_scope_tab_cap, sizeof(InitScopeSlot));
+        if (!init_scope_tab) exit(1);
+        for (int i = 0; i < ocap; i++) if (otab[i].s) {
+            size_t k = init_scope_hash(otab[i].s, otab[i].n) &
+                       (size_t)(init_scope_tab_cap - 1);
+            while (init_scope_tab[k].s)
+                k = (k + 1) & (size_t)(init_scope_tab_cap - 1);
+            init_scope_tab[k] = otab[i];
+        }
+        free(otab);
+    }
+    size_t k = init_scope_hash(s, n) & (size_t)(init_scope_tab_cap - 1);
+    while (init_scope_tab[k].s) {
+        if (init_scope_tab[k].n == n && !strncmp(init_scope_tab[k].s, s, n))
+            return &init_scope_tab[k];
+        k = (k + 1) & (size_t)(init_scope_tab_cap - 1);
+    }
+    if (!insert) return 0;
+    init_scope_tab[k] = (InitScopeSlot){s, n, -1};
+    init_scope_tab_used++;
+    return &init_scope_tab[k];
+}
 static void init_scope_push(const char *s, size_t n) {
     if (init_nscope == init_scope_cap) {
         init_scope_cap = init_scope_cap ? init_scope_cap * 2 : 64;
         init_scope = realloc(init_scope, sizeof(char*) * init_scope_cap);
         init_scope_n = realloc(init_scope_n, sizeof(size_t) * init_scope_cap);
-        if (!init_scope || !init_scope_n) exit(1);
+        init_scope_prev = realloc(init_scope_prev, sizeof(int) * init_scope_cap);
+        if (!init_scope || !init_scope_n || !init_scope_prev) exit(1);
     }
+    InitScopeSlot *slot = init_scope_slot(s, n, 1);
     init_scope[init_nscope] = s;
     init_scope_n[init_nscope] = n;
+    init_scope_prev[init_nscope] = slot->idx;
+    slot->idx = init_nscope;
     init_nscope++;
 }
+static void init_scope_truncate(int saved) {
+    while (init_nscope > saved) {
+        init_nscope--;
+        InitScopeSlot *slot = init_scope_slot(init_scope[init_nscope],
+                                              init_scope_n[init_nscope], 0);
+        if (slot) slot->idx = init_scope_prev[init_nscope];
+    }
+}
 static int init_in_scope(const char *s, size_t n) {
-    for (int i = init_frame_base; i < init_nscope; i++)
-        if (init_scope_n[i] == n && !strncmp(init_scope[i], s, n)) return 1;
-    return 0;
+    InitScopeSlot *slot = init_scope_slot(s, n, 0);
+    return slot && slot->idx >= init_scope_base;
 }
 static void init_walk(int idx);
 static void init_walk_fn(int fn) {
-    for (int i = 0; i < init_nvisited; i++)
-        if (init_visited[i] == fn) return;
-    if (init_nvisited == init_visited_cap) {
-        init_visited_cap = init_visited_cap ? init_visited_cap * 2 : 64;
-        init_visited = realloc(init_visited, sizeof(int) * init_visited_cap);
-        if (!init_visited) exit(1);
+    if (fn >= init_cache_cap) {
+        int cap = init_cache_cap ? init_cache_cap : 256;
+        while (cap <= fn) cap *= 2;
+        init_cache_at = realloc(init_cache_at, cap * sizeof(int));
+        init_cache_depth = realloc(init_cache_depth, cap * sizeof(int));
+        if (!init_cache_at || !init_cache_depth) exit(1);
+        for (int i = init_cache_cap; i < cap; i++) init_cache_at[i] = 0;
+        init_cache_cap = cap;
     }
-    init_visited[init_nvisited++] = fn;
-    int saved = init_nscope;
-    int saved_base = init_frame_base;
-    init_frame_base = saved;
+    int cached = init_cache_at[fn];
+    if (cached > 0 && cached - 1 <= init_current) {
+        if (init_depth + init_cache_depth[fn] > 4096) init_depth_die();
+        if (init_depth + init_cache_depth[fn] > init_max_depth)
+            init_max_depth = init_depth + init_cache_depth[fn];
+        return;
+    }
+    if (cached < 0) { init_cuts++; return; }
+    init_cache_at[fn] = -1;
+    int entry_depth = init_depth;
+    int saved_max = init_max_depth;
+    init_max_depth = init_depth;
+    int cuts0 = init_cuts;
+    int saved_base = init_scope_base;
+    init_scope_base = init_nscope;
     for (int p = nodes[fn].child; p >= 0; p = nodes[p].next)
         if (nodes[p].kind == N_PARAM &&
             !(nodes[p].n == 2 && !strncmp(nodes[p].s, "->", 2)))
             init_scope_push(nodes[p].s, nodes[p].n);
     for (int p = nodes[fn].child; p >= 0; p = nodes[p].next)
         if (nodes[p].kind == N_BLOCK) init_walk(p);
-    init_nscope = saved;
-    init_frame_base = saved_base;
+    init_scope_truncate(init_scope_base);
+    init_scope_base = saved_base;
+    int excursion = init_max_depth - entry_depth;
+    if (saved_max > init_max_depth) init_max_depth = saved_max;
+    if (init_cuts == cuts0) {
+        init_cache_at[fn] = init_current + 1;
+        init_cache_depth[fn] = excursion;
+    } else {
+        init_cache_at[fn] = 0;
+    }
 }
 static void init_walk(int idx) {
     if (idx < 0) return;
-    if (++init_depth > 4096) { /* call chains count here, not just nesting */
-        fprintf(stderr, "error: expression nesting too deep\n");
-        exit(1);
-    }
+    if (++init_depth > 4096) /* call chains count here, not just nesting */
+        init_depth_die();
+    if (init_depth > init_max_depth) init_max_depth = init_depth;
     Node *nd = &nodes[idx];
     switch (nd->kind) {
         case N_IDENT: {
@@ -2947,7 +3133,7 @@ static void init_walk(int idx) {
                         init_scope_push(nodes[bind].s, nodes[bind].n);
                 }
                 init_walk(body);
-                init_nscope = saved;
+                init_scope_truncate(saved);
             }
             break;
         }
@@ -2958,7 +3144,7 @@ static void init_walk(int idx) {
         case N_BLOCK: {
             int saved = init_nscope;
             for (int c = nd->child; c >= 0; c = nodes[c].next) init_walk(c);
-            init_nscope = saved;
+            init_scope_truncate(saved);
             break;
         }
         case N_FOR: {
@@ -2966,7 +3152,7 @@ static void init_walk(int idx) {
             init_walk(child_at(idx, 0));
             init_scope_push(nd->s, nd->n);
             init_walk(child_at(idx, 1));
-            init_nscope = saved;
+            init_scope_truncate(saved);
             break;
         }
         case N_LAMBDA:
@@ -2991,12 +3177,14 @@ static void check_global_init_reach(int prog, int init, int gi) {
     init_prog = prog;
     init_current = gi;
     init_depth = 0;
-    init_nvisited = 0;
-    init_nscope = 0;
-    init_frame_base = 0;
+    init_max_depth = 0;
+    init_cuts = 0;
+    init_scope_truncate(0);
+    init_scope_base = 0;
     init_walk(init);
 }
 static void check_program(int prog) {
+    for (int i = 0; i < init_cache_cap; i++) init_cache_at[i] = 0;
     ncheck_fns = 0;
     nfn_syms = 0;
     nglobal_syms = 0;
@@ -3005,6 +3193,7 @@ static void check_program(int prog) {
     sym_index_reset(&global_idx);
     locals_truncate(0);
     globals_visible = 0;
+    infer_ver++;
     for (int c = nodes[prog].child; c >= 0; c = nodes[c].next) {
         if (nodes[c].kind != N_LET) continue;
         if (sym_index_find(&global_idx, global_syms, nglobal_syms,
@@ -3154,11 +3343,13 @@ static void check_program(int prog) {
                 check_die("global name collides with function", nodes[c].s, nodes[c].n);
             locals_truncate(0);
             globals_visible = gi;
+            infer_ver++;
             check_expr(nodes[c].child);
             if (infer(nodes[c].child) == TY_VOID)
                 check_die("cannot bind a void value to", nodes[c].s, nodes[c].n);
             check_global_init_reach(prog, nodes[c].child, gi);
             global_syms[gi].ty = infer(nodes[c].child);
+            infer_ver++; /* a global's type just became known */
             size_t tnn; const char *tn = expr_type_name(nodes[c].child, &tnn);
             if (tn) { global_syms[gi].tname = tn; global_syms[gi].tn = tnn; }
             gi++;
