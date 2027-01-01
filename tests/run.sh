@@ -43,7 +43,7 @@ expect_fail() {
     if [ $rc -ne "$want" ]; then echo "FAIL $label (rc=$rc, want $want)"; exit 1; fi
 }
 SEED="$T/seed"
-cc -O2 -Wall -Wextra -Werror -o "$SEED" seed/ache.c
+cc -O2 -Wall -Wextra -Werror -o "$SEED" seed/ache.c seed/native_build.c
 # Sync guard: the builtin name set is written three times (seed
 # is_builtin_name, is_reserved in check.ache and emit.ache). The
 # native compiler runs the checker, so lower.ache keeps no copy.
@@ -2054,7 +2054,7 @@ if command -v clang > /dev/null 2>&1; then
     # where cc is clang that must work too: a label followed by a
     # declaration (a C23 extension) and a set-but-unused global
     # both failed it while gcc stayed silent
-    clang -O2 -Wall -Wextra -Werror -o "$T/ache-seed-clang" seed/ache.c
+    clang -O2 -Wall -Wextra -Werror -o "$T/ache-seed-clang" seed/ache.c seed/native_build.c
     "$T/ache-seed-clang" check examples/hello.ache > /dev/null
     clang -O2 -Wall -Wextra -Werror -o "$T/ache-eqcond-clang" "$T/ache-eqcond.c"
     out=$("$T/ache-eqcond-clang") || { echo "FAIL equality condition (clang) (rc=$?)"; exit 1; }

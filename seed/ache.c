@@ -7298,7 +7298,7 @@ int main(int argc, char **argv) {
        or module error. */
     {
         static const char *usage =
-            "usage: ache lex|parse|check|emit-c <file> | pack <in> <out.acheb> | info|dump <file.acheb>\n";
+            "usage: ache lex|parse|check|emit-c <file> | build <file.ache> [-o <output>] | pack <in> <out.acheb> | info|dump <file.acheb>\n";
         if (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
             if (argc != 2) { fprintf(stderr, "%s", usage); return 2; }
             printf("%s", usage); return finish_stdout();
@@ -7306,6 +7306,13 @@ int main(int argc, char **argv) {
         if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V"))) {
             if (argc != 2) { fprintf(stderr, "%s", usage); return 2; }
             printf("ache %s\n", ACHE_VERSION); return finish_stdout();
+        }
+        /* build is the native backend: it writes an ELF executable
+           and never invokes cc. Argument checks, diagnostics and
+           the write live in the linked native compiler. */
+        if (argc >= 2 && !strcmp(argv[1], "build")) {
+            extern int ache_native_main(int argc, char **argv);
+            return ache_native_main(argc, argv);
         }
         int is_pack = argc >= 2 && !strcmp(argv[1], "pack");
         int is_file = argc >= 2 && (!strcmp(argv[1], "lex") ||

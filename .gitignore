@@ -1,4 +1,4 @@
-# Seed binary built by hand (cc -o seed/ache seed/ache.c).
+# Seed binary built by hand (cc -o seed/ache seed/ache.c seed/native_build.c).
 # tests/run.sh builds its own copy in a per-run scratch
 # directory and writes nothing in-tree.
 seed/ache

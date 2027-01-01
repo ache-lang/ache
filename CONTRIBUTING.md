@@ -8,12 +8,19 @@ steps; the rules below are how the repository actually works.
 From the repository root:
 
 ```sh
-cc -O2 -Wall -Wextra -Werror -o seed/ache seed/ache.c
+cc -O2 -Wall -Wextra -Werror -o seed/ache seed/ache.c seed/native_build.c
 ```
 
 That is the exact command the test suite uses, except the suite
 builds into its own per-run scratch directory so parallel runs
 never collide. You rarely need to run it by hand.
+
+`seed/native_build.c` is the native compiler (`ache build`)
+emitted as C. After changing the native sources, rebuild it
+from a working seed: assemble the same `native.ache` that
+`tests/native.sh` writes, `emit-c` it, and rename the C
+`main` to `ache_native_main`. The native suite fails if the
+file drifts.
 
 ## Running the tests
 

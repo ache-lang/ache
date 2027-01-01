@@ -52,9 +52,17 @@ cp compiler/lex.ache compiler/parse.ache compiler/check.ache \
 # differential coverage only; it is not runnable and must never
 # collide with the real examples/hello.ache staged above.
 cp examples/vision/hello.ache "$w/vision-hello.ache"
-cc -O2 seed/ache.c -o "$tmp/seed"
+cc -O2 seed/ache.c seed/native_build.c -o "$tmp/seed"
 "$tmp/seed" check "$w/native.ache"
 "$tmp/seed" emit-c "$w/native.ache" >"$tmp/N0.c"
+# seed/native_build.c is that emit-c with the process entry
+# renamed, so ache build is the native compiler and cannot drift.
+sed -e 's/^int main(int argc, char\*\* argv);$/int ache_native_main(int argc, char** argv);/' \
+    -e 's/^int main(int argc, char\*\* argv) {/int ache_native_main(int argc, char** argv) {/' \
+    "$tmp/N0.c" >"$tmp/N0.renamed.c"
+awk 'BEGIN{p=0} /^#ifndef _XOPEN_SOURCE/{p=1} p{print}' \
+    "$root/seed/native_build.c" >"$tmp/native_build.body.c"
+cmp "$tmp/N0.renamed.c" "$tmp/native_build.body.c"
 cc -O1 "$tmp/N0.c" -o "$tmp/N0"
 cd "$w"
 "$tmp/N0" build native.ache -o N1
