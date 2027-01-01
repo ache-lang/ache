@@ -9897,8 +9897,16 @@ else {
 if (((((strcmp(ache_v_op, "=") != 0) && (ache_v_k != 1LL)) && (ache_v_k != 2LL)) && (ache_v_k != 8LL))) {
 (void)(ache_u_fail_native("compound assignment type"));
 }
-if (({ int64_t _a0 = ache_u_expr_native(ache_v_b); int64_t _a1 = ache_v_k; (_a0 != _a1); })) {
+int64_t ache_v_rhs_k = ache_u_expr_native(ache_v_b); (void)ache_v_rhs_k;
+if ((ache_v_rhs_k != ache_v_k)) {
+if (((((strcmp(ache_v_op, "=") != 0) && (strcmp(ache_v_op, "%=") != 0)) && (ache_v_k == 8LL)) && (ache_v_rhs_k == 1LL))) {
+(void)(ache_u_emit_mov_rr(ache_v_rdi, ache_v_rax));
+(void)(ache_u_emit_cvtsi2sd(0LL, ache_v_rdi));
+(void)(ache_u_emit_movq_gp_xmm(ache_v_rax, 0LL));
+}
+else {
 (void)(ache_u_fail_native("assignment type"));
+}
 }
 if ((strcmp(ache_v_op, "=") != 0)) {
 (void)(ache_u_emit_mov_rr(ache_v_rsi, ache_v_rax));
