@@ -51,6 +51,19 @@ let mut json_arena_next = [-1]
 let mut json_arena_count = [0]
 let mut json_arena_parent = [-1]
 let mut json_arena_indexed = [0]
+// Per-node json_child cursor: (index, node) of the last child
+// fetched from this parent, or (-1, -1) for none. Children are
+// a sibling linked list, so fetching child i from the head on
+// every call made the natural iteration
+//   for i in 0..json_len(node) { json_child(node, i) }
+// quadratic in the container width. The cursor is per parent,
+// not global, so a nested walk (pretty-printing a wide array
+// of arrays) does not evict the outer walk's place. Appending
+// only extends the tail and keeps the cursor valid;
+// json_overwrite replaces a node's children and resets its
+// cursor (and the consumed source's).
+let mut json_arena_cursor_idx = [-1]
+let mut json_arena_cursor_node = [-1]
 
 // Parser state.
 let mut json_src = ""
@@ -96,6 +109,8 @@ fn json_reset() {
     clear(json_arena_count)
     clear(json_arena_parent)
     clear(json_arena_indexed)
+    clear(json_arena_cursor_idx)
+    clear(json_arena_cursor_node)
     push(json_arena_kind, 0)
     push(json_arena_int, 0)
     push(json_arena_text, "")
@@ -106,6 +121,8 @@ fn json_reset() {
     push(json_arena_count, 0)
     push(json_arena_parent, -1)
     push(json_arena_indexed, 0)
+    push(json_arena_cursor_idx, -1)
+    push(json_arena_cursor_node, -1)
 }
 
 fn json_node(kind: int) -> int {
@@ -119,6 +136,8 @@ fn json_node(kind: int) -> int {
     push(json_arena_count, 0)
     push(json_arena_parent, -1)
     push(json_arena_indexed, 0)
+    push(json_arena_cursor_idx, -1)
+    push(json_arena_cursor_node, -1)
     return len(json_arena_kind) - 1
 }
 
@@ -247,6 +266,10 @@ fn json_overwrite(dst: int, src: int) {
     json_arena_last[src] = -1
     json_arena_count[src] = 0
     json_arena_indexed[src] = 0
+    json_arena_cursor_idx[src] = -1
+    json_arena_cursor_node[src] = -1
+    json_arena_cursor_idx[dst] = -1
+    json_arena_cursor_node[dst] = -1
     // The adopted children were indexed under src, not dst;
     // force the next lookup on dst to scan and re-index them.
     json_arena_indexed[dst] = 0
@@ -354,42 +377,31 @@ fn json_len(node: int) -> int {
     return -1
 }
 
-// O(index): walks the sibling list from the head. For a
-// whole-container pass use the cursor below; looping
-// json_child over every index is quadratic in the width.
 fn json_child(node: int, index: int) -> int {
     if index < 0 {
         return -1
     }
+    // Resume from this parent's cursor when it is at or
+    // before the wanted index; sequential iteration then
+    // walks each sibling link once instead of rescanning
+    // from the head for every index.
     let mut cur = json_arena_first[node]
     let mut i = 0
+    if json_arena_cursor_idx[node] >= 0 &&
+            json_arena_cursor_idx[node] <= index {
+        cur = json_arena_cursor_node[node]
+        i = json_arena_cursor_idx[node]
+    }
     while cur != -1 {
         if i == index {
+            json_arena_cursor_idx[node] = i
+            json_arena_cursor_node[node] = cur
             return cur
         }
         i = i + 1
         cur = json_arena_next[cur]
     }
     return -1
-}
-
-// Cursor iteration over children, O(1) per step:
-//   let mut cur = json_first_child(node)
-//   while cur != -1 { ...; cur = json_next_sibling(cur) }
-// Object members come in insertion order with json_key set.
-// Do not mutate the container while iterating.
-fn json_first_child(node: int) -> int {
-    if !json_valid(node) {
-        return -1
-    }
-    return json_arena_first[node]
-}
-
-fn json_next_sibling(node: int) -> int {
-    if !json_valid(node) {
-        return -1
-    }
-    return json_arena_next[node]
 }
 
 fn json_get(node: int, key: string) -> int {
