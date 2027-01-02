@@ -241,12 +241,14 @@ See the bootstrap contract below.)
   and runtime closure probes, and the no-toolchain
   cc-shim/strace group (the shim is an Ache program
   alone on `PATH`; strace runs through `proc_run`).
-  It also re-proves the assembly markers, stage0
-  manifest hash and three-generation fixed point,
-  whose shell forms stay as scaffolding; the umask
-  variants and the trap-only runtime paths stay
-  shell-only. The builtin-by-builtin native corpus
-  is still shell only.
+  It also owns the assembly markers, stage0 manifest
+  hash, three-generation fixed point, z3 proof wiring,
+  and the PASS manifest runtime guard over its
+  recorded PASS/SKIP log. `tests/native.sh` is only a
+  thin launcher: platform and sanitize gates, the
+  stage0 hash trust root, the manifest static check,
+  building the runner with the verified seed, and one
+  timed invocation.
 - `tests/platform-real.ache` is authoritative for
   the platform-real suite: host detection (including
   the Rosetta check), target selection, compiler

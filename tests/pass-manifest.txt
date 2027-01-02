@@ -67,9 +67,9 @@ conditional	tests/run.sh	PASS mcp server	SKIP mcp server
 pass	tests/run.sh	PASS compiler size
 conditional	tests/run.sh	PASS cold self-compile	SKIP cold self-compile
 pass	tests/run.sh	ALL TESTS PASS
-conditional	tests/native.sh	PASS z3 proof	SKIP z3 proof (python3 or libz3 not found)
+conditional	tests/native.ache	PASS z3 proof	SKIP z3 proof (python3 or libz3 not found)
 pass	tests/native.ache	PASS native differential fuzz (proc_run)
-pass	tests/native.ache	PASS native fixed point: three identical generations (proc_run)
+pass	tests/native.ache	PASS native fixed point: three identical generations
 pass	tests/native.ache	PASS native pad/replace/fields probes against stage0 reference (proc_run)
 pass	tests/native.ache	PASS native pad traps (proc_run)
 pass	tests/native.ache	PASS native path builtins (proc_run)
@@ -145,8 +145,6 @@ pass	tests/native.ache	PASS native umask_set file mode (proc_run)
 pass	tests/native.ache	PASS native umask_set trap and rejections (proc_run)
 pass	tests/native.ache	PASS native symlink_create/fifo_create (proc_run)
 pass	tests/native.ache	PASS native compiler sources match seed (proc_run)
-pass	tests/native.sh	PASS native fixed point: three identical generations
-pass	tests/native.sh	ALL NATIVE TESTS PASS
 pass	tests/native.ache	PASS native field-chain mutation (proc_run)
 pass	tests/run.ache	PASS builtin names sync
 pass	tests/run.ache	PASS reserved words sync
@@ -300,6 +298,7 @@ pass	tests/native.ache	PASS native string search and shaping probes against stag
 pass	tests/native.ache	PASS native index_of_from out of bounds trap (proc_run)
 pass	tests/native.ache	PASS native repeat too large trap (proc_run)
 pass	tests/native.ache	PASS tests/native.ache shadow checks
+pass	tests/native.ache	ALL NATIVE TESTS PASS
 pass	tests/platform-real.ache	PASS platform-real probe builds
 conditional	tests/platform-real.ache	PASS platform-real execution (recursion, array, map, exit code)	SKIP macos-arm64 execution|SKIP windows-x86_64 execution|SKIP linux-arm64 execution|SKIP platform-real: no requested target
 conditional	tests/platform-real.ache	PASS platform-real execution (stderr, non-ASCII stdout)	SKIP macos-arm64 execution|SKIP windows-x86_64 execution|SKIP linux-arm64 execution|SKIP platform-real: no requested target
@@ -336,8 +335,8 @@ count	tests/run.ache	14	^[[:space:]]*expect_seed_cli\(
 count	tests/run.ache	5	^[[:space:]]*check_emit_one\(
 count	tests/native.ache	352	^[[:space:]]*seed_reject\(
 count	tests/native.ache	25	^[[:space:]]*subset_reject\(
-count	tests/native.ache	190	^[[:space:]]*probe_out\(
-count	tests/native.ache	193	^[[:space:]]*probe_err\(
+count	tests/native.ache	191	^[[:space:]]*probe_out\(
+count	tests/native.ache	194	^[[:space:]]*probe_err\(
 count	tests/run.sh	393	^reject[[:space:]]
 count	tests/run.sh	0	^[[:space:]]*check_diff[[:space:]]
 count	tests/run.sh	0	^[[:space:]]*emit_diff[[:space:]]

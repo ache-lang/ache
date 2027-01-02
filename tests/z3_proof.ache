@@ -11,9 +11,9 @@
 // Without python3 or libz3 it prints a SKIP line and exits
 // 0; set ACHE_Z3=1 to make either a failure instead.
 // Fixtures are compiled in the scratch directory and the
-// generated files are never executed. Building this file
-// needs a current compiler (proc_run postdates the stage0
-// seed): tests/native.sh builds it with the just-proven N3.
+// generated files are never executed. tests/native.ache
+// builds it with the just-proven N3 and requires exactly
+// one PASS or SKIP verdict line from it.
 //
 // Scope, stated narrowly: each obligation covers one decoded
 // x86-64 instruction template in the generated ELF, assuming

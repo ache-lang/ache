@@ -1,84 +1,44 @@
-// Native suite, written in Ache: incremental slices of
-// tests/native.sh, reimplemented so the shell blocks can
-// be deleted once fully shadowed. This suite is
-// authoritative for the groups whose shell originals
-// were deleted (seed native backend, seed output
-// tmp-symlink contract, size and cold self-compile, CLI
-// contract, check, plain builds, default naming, CLI
-// output contract, output path guard, selective sizes
-// and closure, search/string, string/path/env, arity/
-// string-kind/sleep-void, map, struct, enum/match,
-// merged-kind, string, pad/replace/fields, path,
-// time/abs/min/max, array mutator, sort, env/write,
-// directory/byte, stdin-arity and bool/void rejection
-// groups, plus fib, float rejection, defer, join
-// empty, int literal range, string match dedupe,
-// copy/alias, array slice and split/join groups, the
-// early file/try/kind/link/stat/write/lex-parse/
-// bitwise/deferred/register, env/cwd,
-// evaluation-order, builtin-arity, crypto,
-// env-marker, scoped-arena, arena-reuse and SIMD
-// probe groups, the pad/replace/fields, pad trap,
-// path builtin, time/abs/min/max, array mutator,
-// for-in shrink, sort, env_get/env_has,
-// write_file/append_file and list_dir probe groups,
-// the lambda/generics/traits/patterns/
-// interp/defer/async/channel/future/float-runtime
-// subset rejections and copy-aggregate groups, the
-// no-toolchain cc-shim/strace group, the closed-pipe
-// finish group, the early umask output-mode, rlimit,
-// stack-overflow, trap-only, maps/structs/globals
-// example and map probe groups, and the struct,
-// match/enums/types example, enum/match,
-// float/reserved-name, string builtin, parse_int trap,
-// string search/shaping, index_of_from trap and repeat
-// trap groups, and the mid constant-folding trap
-// order, loop hoisting, smallest-int division, loop
-// name table, split KMP, folding rejection, float
-// compound, checker-shape, bool/void shape, NUL,
-// float differential, check/emit, rejection corpus,
-// reserved word, let annotation, array parameter,
-// ?-defer and option result groups); the fixed-point
-// group also remains in
-// trap groups, and the late long-number/split/
-// arena-RSS, read_file, source-budget, path-
-// escaping, differential-fuzz, resource, arena-
-// stdin, finish, for-range, proc_run, umask_set,
-// symlink/fifo, field-chain and compiler-sources
-// groups); the fixed-point group also remains in
-// shell as scaffolding. Building this file needs a
-// trap groups, and the to_bytes/from_bytes, stdin,
-// bool/void position, gcd/lcm, mkdir_all/copy_file,
-// last-eleven rejection, builtin coverage,
-// final-twelve, last-six, last argument register,
-// frameless, identifier shortcut, branch condition and
-// constant folding value groups, and the subset
-// rejections, source module, stack parameter,
-// global initializer, legal shape, dead-function,
-// runtime trap, join/length and many-symbols/
-// long-literal quadratic groups); the fixed-point
-// group also remains in shell as scaffolding. Building this file needs a
-// current compiler (proc_run postdates the stage0
-// seed): native.sh builds it with the just-proven N3
-// binary.
+// Native suite, written in Ache. This suite is
+// authoritative for the native groups: the
+// three-generation fixed point, seed backend and
+// output contracts, CLI contract, plain builds,
+// selective runtime, the builtin/probe/rejection
+// corpora, differential fuzz, resource and finish
+// groups, compiler sources, and the z3 proof wiring
+// (build tests/z3_proof.ache with the proven N3,
+// require exactly one PASS or SKIP verdict, and
+// report the canonical verdict line). It also owns
+// the runner wiring the shell used to carry: every
+// PASS/SKIP line is recorded to a log in scratch as
+// it is printed, and before the final ALL line the
+// PASS manifest runtime guard is run over that log
+// with the pin the static check wrote, so a required
+// group that never printed fails here, not silently.
+// tests/native.sh is only a thin launcher: platform
+// and sanitize gates, the stage0 hash trust root,
+// the manifest static check, building this runner
+// with the verified seed, and one timed invocation.
+// Building this file therefore needs only the stage0
+// seed (proc_run is in the seed subset now); keep it
+// that way, or the launcher cannot build the runner
+// before the fixed point is proven. The groups run
+// the N3 binary this suite builds in its fixed-point
+// group, as the shell originals ran their N3; running
+// the seed there would stay green while the native
+// CLI regressed. Those invocations use an empty
+// environment except PATH=/none.
 //
-// Usage: native [repo-root] [seed] [scratch-dir]
-//   repo-root defaults to "."; seed defaults to the
-//   stage0 compiler under the root and must be that
-//   stage0 binary or a byte-identical copy of it (the
-//   manifest hash probe checks this); scratch defaults
-//   to a per-pid directory under /tmp and must be
-//   empty, so a stale artifact can never stand in for
-//   a fresh one. The CLI, build, default-naming and
-//   no-toolchain groups run the N3 binary this suite
-//   builds in its fixed-point group, as the shell
-//   originals run their N3; running the seed there
-//   would stay green while the native CLI regressed.
-//   Those invocations use an empty environment except
-//   PATH=/none, mirroring run_cli in native.sh. Prints
-//   one PASS line per check and a final PASS line. The
-//   first mismatch prints FAIL and exits 1. Usage
-//   errors exit 2.
+// Usage: native <repo-root> <seed> <scratch>
+//               <pass-manifest> <pin-file>
+//   The seed must be the stage0 compiler under the
+//   root or a byte-identical copy of it (the manifest
+//   hash probe checks this); scratch must be empty, so
+//   a stale artifact can never stand in for a fresh
+//   one. Every argument is required, so the runtime
+//   guard cannot be skipped by dropping arguments.
+//   Prints one PASS line per check and a final ALL
+//   line. The first mismatch
+//   prints FAIL and exits 1. Usage errors exit 2.
 
 let mut root = "."
 let mut seed = ""
@@ -86,6 +46,9 @@ let mut scratch = ""
 let mut fp = ""
 let mut under_test = ""
 let mut cli_dir = ""
+let mut manifest_bin = ""
+let mut manifest_pin = ""
+let mut pass_log = ""
 
 fn fail(msg: string) {
     print(msg)
@@ -97,10 +60,27 @@ fn fail(msg: string) {
 // from the call list (or a PASS line dropped from a
 // group) fails instead of shrinking the suite quietly.
 // Bump the pinned count in main when adding a group.
+// pass() also records the line to the manifest log in
+// scratch, the log the runtime guard checks at the
+// end; recording is checked, because a log write that
+// silently failed would let the runtime guard pass on
+// a partial log only if the missing lines were also
+// missing from the manifest, which the pin forbids --
+// and a loud failure here is cheaper to diagnose.
 let mut pass_count = 0
+
+fn record_line(msg: string) {
+    if pass_log == "" {
+        fail("FAIL pass log not set before " + msg)
+    }
+    if !append_file(pass_log, msg + "\n") {
+        fail("FAIL cannot record PASS line to " + pass_log)
+    }
+}
 
 fn pass(msg: string) {
     pass_count += 1
+    record_line(msg)
     print(msg)
 }
 
@@ -292,9 +272,10 @@ fn count_lines_with(text: string,
 }
 
 // ---- fixed point and bootstrap-adjacent probes ----
-// Mirrors the head of tests/native.sh: assemble the
-// native compiler sources by their markers, verify the
-// stage0 trust root against bootstrap/manifest.toml,
+// The fixed point the shell head used to prove:
+// assemble the native compiler sources by their
+// markers, verify the stage0 trust root against
+// bootstrap/manifest.toml,
 // then seed -> N0 -> N1 -> N2 -> N3 with the last three
 // generations byte-identical.
 
@@ -512,7 +493,7 @@ fn sha256_of(path: string) -> string {
     return slice(text, 0, sp)
 }
 
-// Assemble the compiler exactly as the shell head does:
+// Assemble the compiler by its markers:
 // checker before its main, the ELF byte buffer and
 // writer between their markers, the native lowerer
 // before its entry marker, then module and driver. The
@@ -575,7 +556,7 @@ fn assemble_native(out: string) {
 // One compiler build in the fixed-point scratch. A clean
 // build runs with an empty environment and PATH=/none,
 // so no C toolchain can leak in; the first two
-// generations inherit the environment, as in the shell.
+// generations inherit the environment.
 fn fp_build(label: string, compiler: string, src: string,
     out: string, clean: bool) {
     let log = fp + "/" + label + ".log"
@@ -630,7 +611,7 @@ fn check_fixed_point() {
         fail("FAIL native fixed point N2 != N3")
     }
     under_test = fp + "/N3"
-    pass("PASS native fixed point: three identical generations (proc_run)")
+    pass("PASS native fixed point: three identical generations")
 }
 
 fn check_seed_native_backend() {
@@ -11077,44 +11058,152 @@ fn check_w14_middle_groups() {
 }
 
 
+// ---- z3 proof and manifest runtime wiring ----
+// The shell tail used to build and run the z3 proof,
+// grep its verdict, capture this runner's output, and
+// run the PASS manifest runtime guard over the
+// capture. All of that lives here now: the proof is
+// built with the just-proven N3 (under_test), exactly
+// one verdict line is required, and the canonical
+// PASS/SKIP line is printed and recorded like every
+// other group line, so the runtime guard below sees
+// it. A missing verdict, two verdicts, stderr noise,
+// or a nonzero exit is a failure, never a skip; the
+// only skip is the proof's own SKIP verdict when
+// python3 or libz3 is absent (ACHE_Z3=1 turns that
+// into a failure inside the proof itself).
+
+fn print_captured(path: string) {
+    for line in lines(read_file(path)) {
+        print(line)
+    }
+}
+
+fn check_z3_proof() {
+    let build_rc = run_child([under_test, "build",
+        join_path("tests/z3_proof.ache"), "-o",
+        scratch + "/z3-proof"], scratch + "/z3-build.log",
+        scratch + "/z3-build.log.err", scratch,
+        ["PATH=/none"], 1)
+    if build_rc != 0 {
+        print_captured(scratch + "/z3-build.log")
+        print_captured(scratch + "/z3-build.log.err")
+        fail("FAIL tests/z3_proof.ache build rc="
+            + str(build_rc))
+    }
+    expect_empty("native z3 build stdout",
+        scratch + "/z3-build.log")
+    expect_empty("native z3 build stderr",
+        scratch + "/z3-build.log.err")
+    // Inherit the environment (ACHE_Z3 must reach the
+    // proof) and allow the shell's old 300s budget.
+    let rc = proc_run([scratch + "/z3-proof", under_test,
+        join_path("tests/z3_oracle.py"),
+        scratch + "/z3-scratch"], "/dev/null",
+        scratch + "/z3.out", scratch + "/z3.err",
+        scratch, [], 300000, 0)
+    print_captured(scratch + "/z3.out")
+    if rc != 0 {
+        print_captured(scratch + "/z3.err")
+        fail("FAIL z3 proof rc=" + str(rc))
+    }
+    expect_empty("native z3 stderr", scratch + "/z3.err")
+    let mut pass_verdicts = 0
+    let mut skip_verdicts = 0
+    for line in lines(read_file(scratch + "/z3.out")) {
+        if starts_with(line, "PASS z3 proof") {
+            pass_verdicts += 1
+        }
+        if starts_with(line, "SKIP z3 proof") {
+            skip_verdicts += 1
+        }
+    }
+    if pass_verdicts == 1 && skip_verdicts == 0 {
+        record_line("PASS z3 proof")
+        print("PASS z3 proof")
+    } else if pass_verdicts == 0 && skip_verdicts == 1 {
+        record_line("SKIP z3 proof (python3 or libz3 not found)")
+        print("SKIP z3 proof (python3 or libz3 not found)")
+    } else {
+        fail("FAIL z3 proof: pass verdicts "
+            + str(pass_verdicts) + ", skip verdicts "
+            + str(skip_verdicts) + ", want exactly one")
+    }
+}
+
+// The runtime half of the PASS manifest guard: every
+// required line for this file must be in the recorded
+// log, and the manifest must still match the pin the
+// static check wrote before anything ran. Runs after
+// the shadow line is recorded and before ALL, so a
+// missing group cannot hide behind the final line.
+fn check_manifest_runtime() {
+    let rc = run_child([manifest_bin, "runtime", root,
+        "tests/native.ache", pass_log, manifest_pin],
+        scratch + "/pass-manifest-runtime.log",
+        scratch + "/pass-manifest-runtime.log.err",
+        scratch, ["PATH=/none"], 1)
+    print_captured(scratch + "/pass-manifest-runtime.log")
+    if rc != 0 {
+        print_captured(
+            scratch + "/pass-manifest-runtime.log.err")
+        fail("FAIL pass manifest runtime check rc="
+            + str(rc))
+    }
+    expect_empty("native pass manifest runtime stderr",
+        scratch + "/pass-manifest-runtime.log.err")
+}
+
 fn main() {
-    if arg_count() > 4 {
-        eprint("usage: native [repo-root] [seed] [scratch]")
+    if arg_count() != 6 {
+        eprint("usage: native [repo-root] [seed] [scratch] "
+            + "<pass-manifest> <pin-file>")
         exit(2)
     }
-    if arg_count() >= 2 {
-        root = arg(1)
-    }
-    if arg_count() >= 3 {
-        seed = arg(2)
-    }
-    if arg_count() == 4 {
-        scratch = arg(3)
-    }
-    if root == "" {
-        eprint("usage: native [repo-root] [seed] [scratch]")
+    root = arg(1)
+    seed = arg(2)
+    scratch = arg(3)
+    manifest_bin = arg(4)
+    manifest_pin = arg(5)
+    if root == "" || seed == "" || scratch == ""
+    || manifest_bin == "" || manifest_pin == "" {
+        eprint("usage: native [repo-root] [seed] [scratch] "
+            + "<pass-manifest> <pin-file>")
         exit(2)
-    }
-    if seed == "" {
-        seed = join_path("bootstrap/ache-linux-x86_64")
     }
     // Child processes run in the scratch directory, so
-    // a relative seed or scratch would resolve there
-    // instead of here. Pin both absolute up front. The
-    // empty-root check above must come first: pinning
-    // "" would turn it into cwd + "/" and the usage
-    // error would never fire.
+    // a relative path would resolve there instead of
+    // here. Pin every path absolute up front. The
+    // empty-argument check above must come first:
+    // pinning "" would turn it into cwd + "/" and the
+    // usage error would never fire.
     if!starts_with(root, "/") {
         root = cwd() + "/" + root
     }
     if!starts_with(seed, "/") {
         seed = cwd() + "/" + seed
     }
-    if scratch != "" && !starts_with(scratch, "/") {
+    if!starts_with(scratch, "/") {
         scratch = cwd() + "/" + scratch
     }
-    if scratch == "" {
-        scratch = "/tmp/ache-native-proc-" + str(pid())
+    if!starts_with(manifest_bin, "/") {
+        manifest_bin = cwd() + "/" + manifest_bin
+    }
+    if!starts_with(manifest_pin, "/") {
+        manifest_pin = cwd() + "/" + manifest_pin
+    }
+    // Fail fast on a missing runtime guard, before the
+    // long groups: discovering it at the end would
+    // waste the run, and skipping it would be vacuous.
+    if!is_file(manifest_bin)
+    || (file_mode(manifest_bin) & 73) == 0 {
+        fail("FAIL pass-manifest not executable: "
+            + manifest_bin)
+    }
+    if!is_file(manifest_pin)
+    || len(trim(read_file(manifest_pin))) == 0 {
+        fail("FAIL pass-manifest pin missing or empty: "
+            + manifest_pin)
     }
     if!mkdir_all(scratch) {
         fail("FAIL cannot create scratch " + scratch)
@@ -11122,6 +11211,8 @@ fn main() {
     if len(list_dir(scratch)) != 0 {
         fail("FAIL scratch not empty " + scratch)
     }
+    pass_log = scratch + "/pass-manifest.log"
+    write_or_fail(pass_log, "")
     check_fixed_point()
     check_seed_native_backend()
     check_seed_output_contract()
@@ -11164,6 +11255,7 @@ fn main() {
     check_late_compiler_sources()
     check_w14_early_groups()
     check_w14_middle_groups()
+    check_z3_proof()
     // Exact size, so a dropped case or group fails
     // here instead of shrinking the corpus. Bump when
     // adding cases.
@@ -11179,5 +11271,9 @@ fn main() {
         fail("FAIL PASS count " + str(pass_count)
             + " want 175")
     }
+    record_line("PASS tests/native.ache shadow checks")
     print("PASS tests/native.ache shadow checks")
+    check_manifest_runtime()
+    record_line("ALL NATIVE TESTS PASS")
+    print("ALL NATIVE TESTS PASS")
 }
