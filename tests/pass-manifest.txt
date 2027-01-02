@@ -336,8 +336,8 @@ count	tests/run.ache	14	^[[:space:]]*expect_seed_cli\(
 count	tests/run.ache	5	^[[:space:]]*check_emit_one\(
 count	tests/native.ache	352	^[[:space:]]*seed_reject\(
 count	tests/native.ache	25	^[[:space:]]*subset_reject\(
-count	tests/native.ache	190	^[[:space:]]*probe_out\(
-count	tests/native.ache	193	^[[:space:]]*probe_err\(
+count	tests/native.ache	191	^[[:space:]]*probe_out\(
+count	tests/native.ache	194	^[[:space:]]*probe_err\(
 count	tests/run.sh	393	^reject[[:space:]]
 count	tests/run.sh	0	^[[:space:]]*check_diff[[:space:]]
 count	tests/run.sh	0	^[[:space:]]*emit_diff[[:space:]]
