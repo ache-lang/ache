@@ -81,10 +81,7 @@
 //   "&&" are skipped, order and duplicates survive):
 //   url_query_count(q) -> int; url_query_key_at(q, i) and
 //   url_query_value_at(q, i) -> string, decoded, "" when i is out
-//   of range; url_query_pairs(q) -> UrlQueryPairs, every pair
-//   decoded in order, the linear way to walk a whole query
-//   (key_at/value_at rescan per call, so indexing through all
-//   fields is quadratic); url_query_get(q, key) -> UrlQueryValue, the first
+//   of range; url_query_get(q, key) -> UrlQueryValue, the first
 //   match, found telling absent from blank; url_query_has(q,
 //   key) -> bool. Decoding here is lenient where url_unquote is
 //   strict, matching Python parse_qsl: an invalid escape stays
@@ -162,11 +159,6 @@ struct UrlResult {
 struct UrlQueryValue {
     found: bool,
     value: string
-}
-
-struct UrlQueryPairs {
-    keys: [string],
-    values: [string]
 }
 
 fn url_parts_err(error: string, offset: int) -> UrlParts {
@@ -840,26 +832,15 @@ fn url_form_decode_lenient(s: string) -> string {
 // no such field. A field is never "" itself, so "" is a safe
 // sentinel here.
 fn url_query_field_at(q: string, want: int) -> string {
-    // Byte scan, no split: splitting the whole query per call
-    // made iterating N fields allocate O(N^2) arena memory.
-    // This still rescans from the start, so a full traversal
-    // is O(N^2) time; it just allocates only the one field.
-    if want < 0 {
-        return ""
-    }
-    let n = len(q)
+    let items = split(q, "&")
     let mut seen = 0
-    let mut start = 0
     let mut i = 0
-    while i <= n {
-        if i == n || byte_at(q, i) == 38 {
-            if i > start {
-                if seen == want {
-                    return slice(q, start, i)
-                }
-                seen += 1
+    while i < len(items) {
+        if items[i] != "" {
+            if seen == want {
+                return items[i]
             }
-            start = i + 1
+            seen += 1
         }
         i += 1
     }
@@ -867,20 +848,16 @@ fn url_query_field_at(q: string, want: int) -> string {
 }
 
 fn url_query_count(q: string) -> int {
-    let n = len(q)
-    let mut found = 0
-    let mut start = 0
+    let items = split(q, "&")
+    let mut n = 0
     let mut i = 0
-    while i <= n {
-        if i == n || byte_at(q, i) == 38 {
-            if i > start {
-                found += 1
-            }
-            start = i + 1
+    while i < len(items) {
+        if items[i] != "" {
+            n += 1
         }
         i += 1
     }
-    return found
+    return n
 }
 
 fn url_query_raw_key(field: string) -> string {
@@ -934,29 +911,6 @@ fn url_query_get(q: string, key: string) -> UrlQueryValue {
 
 fn url_query_has(q: string, key: string) -> bool {
     return url_query_get(q, key).found
-}
-
-// Every pair, decoded, in order, duplicates kept. One split,
-// one pass: this is the linear way to walk a whole query.
-// Indexing with url_query_key_at/value_at instead rescans
-// from the start per call, so walking N fields that way is
-// quadratic in time.
-fn url_query_pairs(q: string) -> UrlQueryPairs {
-    let items = split(q, "&")
-    let mut keys = split("", ",")
-    let mut values = split("", ",")
-    let mut i = 0
-    while i < len(items) {
-        let field = items[i]
-        if field != "" {
-            push(keys, url_form_decode_lenient(
-                url_query_raw_key(field)))
-            push(values, url_form_decode_lenient(
-                url_query_raw_value(field)))
-        }
-        i += 1
-    }
-    return UrlQueryPairs(keys, values)
 }
 
 fn url_query_append(q: string, key: string,
@@ -1014,7 +968,7 @@ fn url_params_of(path: string) -> string {
 
 fn url_join(base: string, ref: string) -> string {
     if base == "" {
-        return ref
+        return url_sanitize(ref)
     }
     if ref == "" {
         return base
@@ -1025,7 +979,7 @@ fn url_join(base: string, ref: string) -> string {
         return ref
     }
     if r.scheme != b.scheme || !url_uses_relative(r.scheme) {
-        return ref
+        return url_sanitize(ref)
     }
     let mut netloc = r.netloc
     if url_uses_netloc(r.scheme) {
