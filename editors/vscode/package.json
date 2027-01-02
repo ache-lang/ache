@@ -42,8 +42,7 @@
     }
   },
   "scripts": {
-    "check": "node --check extension.js",
-    "test": "python3 test/check_grammar.py"
+    "check": "node --check extension.js"
   },
   "contributes": {
     "languages": [

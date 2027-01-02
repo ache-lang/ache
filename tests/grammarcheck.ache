@@ -1,0 +1,1536 @@
+// grammarcheck.ache -- grammar test for the Ache VS Code
+// extension, written in Ache. This replaces the Python
+// checker that used to live in editors/vscode/test/.
+//
+// Validates the TextMate grammar, the package manifest, the
+// language configuration, and the snippets as strict JSON
+// (std/json.ache json_parse_strict, so a duplicate key in any
+// of them is an error); checks that every path the manifest
+// points at exists; then tokenizes the fixture files with a
+// simplified TextMate engine and asserts the scopes in
+// editors/vscode/test/manifest.json.
+//
+// Build by concatenation over the two std files it uses, as
+// tests/run.sh does:
+//   cat std/json.ache std/regex.ache tests/grammarcheck.ache
+// There is no module system yet, so this file has no main of
+// its own until those two are above it. The gc_ prefix is
+// reserved by this file.
+//
+// Usage: grammarcheck [GRAMMAR-PATH]
+// Run from the repository root or from editors/vscode; the
+// extension directory is found from either. GRAMMAR-PATH
+// overrides the grammar file (the manifests and fixtures
+// still come from the extension directory), which is how the
+// suite feeds it bad grammars. Exit codes: 0 pass, 1
+// assertion or grammar failure, 2 usage/IO.
+//
+// This is not a full Oniguruma/TextMate implementation.
+// Patterns run on std/regex.ache, which deliberately has no
+// lookahead or lookbehind, so the four lookaround shapes the
+// grammar needs are handled by an explicit scanner around
+// the regex engine instead:
+//   - a leading (?<=...) or (?<!...) is checked against the
+//     text before the match start;
+//   - a trailing (?=...) or (?!...) is checked against the
+//     text after the match end;
+//   - a trailing |(?=$) alternative matches empty at end of
+//     line (the unterminated-string end rule).
+// The scanner checks the lookaround after the main pattern
+// has matched; it does not backtrack into the main pattern,
+// so a pattern whose quantifier can consume the lookahead
+// text (a*(?=a)) is outside the subset, as are lookarounds
+// anywhere else, inline flags, backreferences, and the
+// constructs the Python checker rejected outright (\G,
+// atomic groups, named groups, \p{...}, possessive
+// quantifiers). Anything outside the subset is an error
+// naming the construct, never a silent skip. Includes must
+// be #name or $self; there are no injection grammars or
+// while patterns. Spans and columns are byte offsets;
+// fixture text is ASCII, where that agrees with the Python
+// checker's character offsets.
+
+let mut gc_ext = ""
+let mut gc_err = ""
+let mut gc_err_code = 1
+let mut gc_failed = false
+let mut gc_grammar = -1
+
+fn gc_fail(msg: string) -> bool {
+    if !gc_failed {
+        gc_err = msg
+        gc_err_code = 1
+        gc_failed = true
+    }
+    return false
+}
+
+fn gc_io_fail(msg: string) -> bool {
+    if !gc_failed {
+        gc_err = msg
+        gc_err_code = 2
+        gc_failed = true
+    }
+    return false
+}
+
+// Python-repr-style quoting for diagnostics: single quotes,
+// backslash escapes for the quote, backslash, and controls.
+fn gc_repr(s: string) -> string {
+    let mut out = "'"
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c == 39 {
+            out += "\\'"
+        } else if c == 92 {
+            out += "\\\\"
+        } else if c == 10 {
+            out += "\\n"
+        } else if c == 13 {
+            out += "\\r"
+        } else if c == 9 {
+            out += "\\t"
+        } else if c < 32 || c == 127 {
+            let hex = "0123456789abcdef"
+            out += "\\x" + slice(hex, c / 16, c / 16 + 1) +
+                slice(hex, c % 16, c % 16 + 1)
+        } else {
+            out += slice(s, i, i + 1)
+        }
+        i += 1
+    }
+    return out + "'"
+}
+
+fn gc_is_word(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) || c == 95
+}
+
+// ---- JSON access over the std/json arena ----
+
+fn gc_jget(node: int, key: string) -> int {
+    if node < 0 || json_kind(node) != 6 {
+        return -1
+    }
+    return json_get(node, key)
+}
+
+fn gc_jstr(node: int, key: string) -> string {
+    let v = gc_jget(node, key)
+    if v < 0 || json_kind(v) != 4 {
+        return ""
+    }
+    return json_string(v)
+}
+
+fn gc_jhas_str(node: int, key: string) -> bool {
+    let v = gc_jget(node, key)
+    return v >= 0 && json_kind(v) == 4
+}
+
+// Load a JSON file strictly: duplicate keys are a failure,
+// a missing file is an IO error, other syntax errors name
+// the byte offset. Returns the root node or -1.
+fn gc_load_json(path: string) -> int {
+    if !is_file(path) {
+        gc_io_fail(path + ": no such file")
+        return -1
+    }
+    let root = json_parse_strict(read_file(path))
+    if root == -1 {
+        if starts_with(json_error_message(), "duplicate key") {
+            gc_fail(path + ": " + json_error_message())
+        } else {
+            gc_fail(path + ": invalid JSON at byte " +
+                str(json_error_offset()) + ": " +
+                json_error_message())
+        }
+        return -1
+    }
+    return root
+}
+
+// ---- Patterns: reject list, lookaround scanner, matching ----
+
+// Pattern records. body is what std/regex compiles, with a
+// leading lookbehind and a trailing lookahead stripped off
+// into ahead/behind subpatterns for the scanner. alt_eol is
+// the trailing |(?=$) alternative. start_boundary is 1 when
+// every top-level alternative begins with \b, -1 for \B, 0
+// otherwise; anchored is true when every alternative begins
+// with ^. Both exist because matching is anchored at a
+// candidate start inside the line, where the regex engine
+// alone cannot see the preceding byte.
+let mut gc_pat_body = [""]
+let mut gc_pat_ahead = [""]
+let mut gc_pat_ahead_neg = [0]
+let mut gc_pat_behind = [""]
+let mut gc_pat_behind_neg = [0]
+let mut gc_pat_alt_eol = [0]
+let mut gc_pat_boundary = [0]
+let mut gc_pat_anchored = [0]
+
+// Last match: capture spans, -1 when a group did not
+// participate. Index 0 is the whole match.
+let mut gc_m_start = [0]
+let mut gc_m_end = [0]
+let mut gc_m_ngroups = 0
+
+// Constructs that would mistranslate or stall, rejected by
+// a plain scan exactly as the Python checker rejected them
+// (including inside character classes, where its scan also
+// fired). Order matches the old list.
+fn gc_reject_scan(pattern: string, where: string) -> bool {
+    if contains(pattern, "\\G") {
+        return gc_fail(where + ": unsupported construct " +
+            "\\G anchor in " + gc_repr(pattern))
+    }
+    if contains(pattern, "(?>") {
+        return gc_fail(where + ": unsupported construct " +
+            "atomic group in " + gc_repr(pattern))
+    }
+    let mut i = 0
+    while i + 2 < len(pattern) {
+        if byte_at(pattern, i) == 40 &&
+            byte_at(pattern, i + 1) == 63 {
+            let mut j = i + 2
+            if byte_at(pattern, j) == 80 {
+                j += 1
+            }
+            if j < len(pattern) && byte_at(pattern, j) == 60 &&
+                j + 1 < len(pattern) &&
+                gc_is_word(byte_at(pattern, j + 1)) &&
+                !(byte_at(pattern, j + 1) >= 48 &&
+                byte_at(pattern, j + 1) <= 57) {
+                return gc_fail(where +
+                    ": unsupported construct named group " +
+                    "(use plain captures) in " +
+                    gc_repr(pattern))
+            }
+        }
+        i += 1
+    }
+    if contains(pattern, "\\p{") {
+        return gc_fail(where + ": unsupported construct " +
+            "\\p{...} unicode class in " + gc_repr(pattern))
+    }
+    i = 0
+    while i + 1 < len(pattern) {
+        let c = byte_at(pattern, i)
+        if (c == 42 || c == 43 || c == 63 || c == 125) &&
+            byte_at(pattern, i + 1) == 43 {
+            return gc_fail(where +
+                ": unsupported construct possessive " +
+                "quantifier in " + gc_repr(pattern))
+        }
+        i += 1
+    }
+    return true
+}
+
+// Index of the ')' closing the '(' at open, honouring
+// escapes and character classes, or -1.
+fn gc_close_paren(s: string, open: int) -> int {
+    let mut depth = 0
+    let mut i = open
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c == 92 {
+            i += 2
+        } else if c == 91 {
+            i += 1
+            if i < len(s) && byte_at(s, i) == 94 {
+                i += 1
+            }
+            if i < len(s) && byte_at(s, i) == 93 {
+                i += 1
+            }
+            while i < len(s) && byte_at(s, i) != 93 {
+                if byte_at(s, i) == 92 {
+                    i += 1
+                }
+                i += 1
+            }
+            i += 1
+        } else if c == 40 {
+            depth += 1
+            i += 1
+        } else if c == 41 {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+// Positions of top-level '|' in a pattern body.
+fn gc_top_alts(s: string) -> [int] {
+    let mut out: [int] = []
+    let mut depth = 0
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c == 92 {
+            i += 2
+        } else if c == 91 {
+            i += 1
+            if i < len(s) && byte_at(s, i) == 94 {
+                i += 1
+            }
+            if i < len(s) && byte_at(s, i) == 93 {
+                i += 1
+            }
+            while i < len(s) && byte_at(s, i) != 93 {
+                if byte_at(s, i) == 92 {
+                    i += 1
+                }
+                i += 1
+            }
+            i += 1
+        } else if c == 40 {
+            depth += 1
+            i += 1
+        } else if c == 41 {
+            depth -= 1
+            i += 1
+        } else {
+            if c == 124 && depth == 0 {
+                push(out, i)
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+// What every top-level alternative of body starts with,
+// after stripping group openers: 1 for \b, -1 for \B, 2
+// for ^, 0 for anything mixed or other.
+fn gc_alt_prefix(body: string) -> int {
+    let alts = gc_top_alts(body)
+    let mut starts: [int] = []
+    push(starts, 0)
+    for a in alts {
+        push(starts, a + 1)
+    }
+    let mut want = 0
+    let mut first = true
+    for st in starts {
+        let mut i = st
+        let mut stripping = true
+        while stripping {
+            if i + 2 < len(body) &&
+                slice(body, i, i + 3) == "(?:" {
+                i += 3
+            } else if i < len(body) &&
+                byte_at(body, i) == 40 {
+                i += 1
+            } else {
+                stripping = false
+            }
+        }
+        let mut kind = 0
+        if i + 1 < len(body) && byte_at(body, i) == 92 &&
+            byte_at(body, i + 1) == 98 {
+            kind = 1
+        } else if i + 1 < len(body) &&
+            byte_at(body, i) == 92 &&
+            byte_at(body, i + 1) == 66 {
+            kind = -1
+        } else if i < len(body) && byte_at(body, i) == 94 {
+            kind = 2
+        }
+        if first {
+            want = kind
+            first = false
+        } else if kind != want {
+            return 0
+        }
+    }
+    return want
+}
+
+fn gc_compile_check(sub: string, pattern: string,
+    where: string) -> bool {
+    if regex_compile(sub) == 0 {
+        return gc_fail(where + ": bad regex " +
+            gc_repr(pattern) + ": " + regex_error() +
+            " at byte " + str(regex_error_offset()))
+    }
+    return true
+}
+
+// Validate a grammar pattern and record it, or return -1
+// with gc_err set. See the header for the subset.
+fn gc_make_pattern(pattern: string, where: string) -> int {
+    if !gc_reject_scan(pattern, where) {
+        return -1
+    }
+    let mut body = pattern
+    let mut ahead = ""
+    let mut ahead_neg = 0
+    let mut behind = ""
+    let mut behind_neg = 0
+    let mut alt_eol = 0
+    if starts_with(body, "(?<=") || starts_with(body, "(?<!") {
+        let close_at = gc_close_paren(body, 0)
+        if close_at == -1 {
+            gc_fail(where + ": bad regex " + gc_repr(pattern) +
+                ": unterminated lookbehind")
+            return -1
+        }
+        if byte_at(body, 3) == 33 {
+            behind_neg = 1
+        }
+        behind = slice(body, 4, close_at)
+        body = slice(body, close_at + 1, len(body))
+    }
+    if ends_with(body, "|(?=$)") {
+        alt_eol = 1
+        body = slice(body, 0, len(body) - 6)
+    } else {
+        // A trailing (?=...) or (?!...) whose close paren is
+        // the last byte, at top level. The last such opener
+        // wins, so (?=a)(?=b) keeps the first in the body,
+        // where the regex engine rejects it by name.
+        let mut open = -1
+        let mut i = 0
+        let mut depth = 0
+        while i + 2 < len(body) {
+            let c = byte_at(body, i)
+            if c == 92 {
+                i += 2
+            } else if c == 91 {
+                i += 1
+                if i < len(body) && byte_at(body, i) == 94 {
+                    i += 1
+                }
+                if i < len(body) && byte_at(body, i) == 93 {
+                    i += 1
+                }
+                while i < len(body) && byte_at(body, i) != 93 {
+                    if byte_at(body, i) == 92 {
+                        i += 1
+                    }
+                    i += 1
+                }
+                i += 1
+            } else if c == 40 {
+                if depth == 0 && byte_at(body, i + 1) == 63 &&
+                    (byte_at(body, i + 2) == 61 ||
+                    byte_at(body, i + 2) == 33) &&
+                    gc_close_paren(body, i) ==
+                    len(body) - 1 {
+                    open = i
+                }
+                depth += 1
+                i += 1
+            } else if c == 41 {
+                depth -= 1
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if open != -1 {
+            if byte_at(body, open + 2) == 33 {
+                ahead_neg = 1
+            }
+            ahead = slice(body, open + 3, len(body) - 1)
+            body = slice(body, 0, open)
+        }
+    }
+    if !gc_compile_check(body, pattern, where) {
+        return -1
+    }
+    if ahead != "" && !gc_compile_check(ahead, pattern, where) {
+        return -1
+    }
+    if behind != "" && !gc_compile_check(behind, pattern, where) {
+        return -1
+    }
+    let prefix = gc_alt_prefix(body)
+    push(gc_pat_body, body)
+    push(gc_pat_ahead, ahead)
+    push(gc_pat_ahead_neg, ahead_neg)
+    push(gc_pat_behind, behind)
+    push(gc_pat_behind_neg, behind_neg)
+    push(gc_pat_alt_eol, alt_eol)
+    if prefix == 1 || prefix == -1 {
+        push(gc_pat_boundary, prefix)
+    } else {
+        push(gc_pat_boundary, 0)
+    }
+    if prefix == 2 {
+        push(gc_pat_anchored, 1)
+    } else {
+        push(gc_pat_anchored, 0)
+    }
+    let pat = len(gc_pat_body) - 1
+    // Zero-width at empty input would stall the tokenizer.
+    // The string end rule ("|(?=$)) is fine: it only matches
+    // empty at end of line, which the tokenizer handles by
+    // popping.
+    if pattern != "\"|(?=$)" && gc_search(pat, "", 0) == 0 &&
+        gc_m_end[0] == 0 {
+        gc_fail(where + ": pattern can match empty: " +
+            gc_repr(pattern))
+        return -1
+    }
+    return pat
+}
+
+fn gc_boundary_at(line: string, pos: int) -> bool {
+    let mut before = false
+    let mut after = false
+    if pos > 0 {
+        before = gc_is_word(byte_at(line, pos - 1))
+    }
+    if pos < len(line) {
+        after = gc_is_word(byte_at(line, pos))
+    }
+    return before != after
+}
+
+// Save the regex engine's last-match spans, offset by base,
+// into gc_m_start/gc_m_end.
+fn gc_save_caps(base: int) {
+    clear(gc_m_start)
+    clear(gc_m_end)
+    gc_m_ngroups = regex_group_count()
+    let mut i = 0
+    while i <= gc_m_ngroups {
+        let s = regex_span_start(i)
+        let e = regex_span_end(i)
+        if s == -1 {
+            push(gc_m_start, -1)
+            push(gc_m_end, -1)
+        } else {
+            push(gc_m_start, base + s)
+            push(gc_m_end, base + e)
+        }
+        i += 1
+    }
+}
+
+// The lookbehind subpattern must match some suffix of
+// line[0..pos] exactly (positive) or none of them
+// (negative). The grammar's is a single character class;
+// trying every start also covers fixed-width subpatterns.
+fn gc_behind_ok(pat: int, line: string, pos: int) -> bool {
+    let sub = gc_pat_behind[pat]
+    if sub == "" {
+        return true
+    }
+    if regex_compile(sub) == 0 {
+        return false
+    }
+    let mut found = false
+    let mut t = 0
+    while t <= pos && !found {
+        if regex_match(slice(line, t, pos)) == 1 &&
+            regex_span_end(0) == pos - t {
+            found = true
+        }
+        t += 1
+    }
+    if gc_pat_behind_neg[pat] == 1 {
+        return !found
+    }
+    return found
+}
+
+fn gc_ahead_ok(pat: int, line: string, end: int) -> bool {
+    let sub = gc_pat_ahead[pat]
+    if sub == "" {
+        return true
+    }
+    if regex_compile(sub) == 0 {
+        return false
+    }
+    let hit = regex_match(slice(line, end, len(line))) == 1
+    if gc_pat_ahead_neg[pat] == 1 {
+        return !hit
+    }
+    return hit
+}
+
+// Leftmost match of pat in line at or after pos, or -1.
+// On a match gc_m_start/gc_m_end hold the capture spans.
+// Candidates are tried anchored at each start position, so
+// ^ and a leading \b or \B see the real line, not a slice.
+fn gc_search(pat: int, line: string, pos: int) -> int {
+    // Compile the body once; the lookaround checks compile
+    // their subpatterns over it, so only patterns with a
+    // lookaround pay a recompile per candidate start.
+    let mut body_ready = regex_compile(gc_pat_body[pat]) == 1
+    let mut s = pos
+    while s <= len(line) {
+        let mut skip = false
+        if gc_pat_anchored[pat] == 1 && s != 0 {
+            skip = true
+        }
+        if gc_pat_boundary[pat] == 1 &&
+            !gc_boundary_at(line, s) {
+            skip = true
+        }
+        if gc_pat_boundary[pat] == -1 &&
+            gc_boundary_at(line, s) {
+            skip = true
+        }
+        if !skip && gc_behind_ok(pat, line, s) {
+            if gc_pat_behind[pat] != "" {
+                body_ready = false
+            }
+            if !body_ready {
+                body_ready =
+                    regex_compile(gc_pat_body[pat]) == 1
+            }
+            if body_ready &&
+                regex_match(slice(line, s, len(line))) == 1 {
+                gc_save_caps(s)
+                let ahead_ok = gc_ahead_ok(pat, line, gc_m_end[0])
+                if gc_pat_ahead[pat] != "" {
+                    body_ready = false
+                }
+                if ahead_ok {
+                    return s
+                }
+            } else if gc_pat_alt_eol[pat] == 1 &&
+                s == len(line) {
+                clear(gc_m_start)
+                clear(gc_m_end)
+                gc_m_ngroups = 0
+                push(gc_m_start, s)
+                push(gc_m_end, s)
+                if gc_ahead_ok(pat, line, s) {
+                    return s
+                }
+            }
+        }
+        s += 1
+    }
+    return -1
+}
+
+// ---- Rules ----
+
+// Rule records. kind 0 is a match rule (pat), kind 1 is a
+// begin/end rule (pat is begin, end_pat is end, inner is a
+// segment of gc_pool). Captures are separate records keyed
+// by rule and which (0 captures, 1 beginCaptures, 2
+// endCaptures); sub is a gc_pool segment of rule indices.
+let mut gc_rule_name = [""]
+let mut gc_rule_where = [""]
+let mut gc_rule_kind = [0]
+let mut gc_rule_pat = [0]
+let mut gc_rule_end_pat = [0]
+let mut gc_rule_inner_start = [0]
+let mut gc_rule_inner_count = [0]
+let mut gc_pool = [0]
+let mut gc_cap_rule = [0]
+let mut gc_cap_which = [0]
+let mut gc_cap_num = [0]
+let mut gc_cap_name = [""]
+let mut gc_cap_sub_start = [0]
+let mut gc_cap_sub_count = [0]
+
+fn gc_pool_add(items: [int]) -> int {
+    let start = len(gc_pool)
+    for v in items {
+        push(gc_pool, v)
+    }
+    return start
+}
+
+fn gc_pool_list(start: int, n_items: int) -> [int] {
+    let mut out: [int] = []
+    let mut i = 0
+    while i < n_items {
+        push(out, gc_pool[start + i])
+        i += 1
+    }
+    return out
+}
+
+// ^[a-z][\w-]*(\.[\w-]+)*$ by explicit scan (ASCII \w).
+fn gc_scope_ok(name: string) -> bool {
+    if len(name) == 0 {
+        return false
+    }
+    let c0 = byte_at(name, 0)
+    if c0 < 97 || c0 > 122 {
+        return false
+    }
+    let mut i = 1
+    let mut seg = 1
+    while i < len(name) {
+        let c = byte_at(name, i)
+        if c == 46 {
+            if seg == 0 {
+                return false
+            }
+            seg = 0
+        } else if gc_is_word(c) || c == 45 {
+            seg += 1
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return seg > 0
+}
+
+fn gc_make_rule(raw: int, where: string) -> int {
+    if json_kind(raw) != 6 {
+        gc_fail(where + ": rule is not an object")
+        return -1
+    }
+    push(gc_rule_name, gc_jstr(raw, "name"))
+    push(gc_rule_where, where)
+    push(gc_rule_kind, 0)
+    push(gc_rule_pat, -1)
+    push(gc_rule_end_pat, -1)
+    push(gc_rule_inner_start, 0)
+    push(gc_rule_inner_count, 0)
+    let rule = len(gc_rule_name) - 1
+    let has_match = gc_jget(raw, "match") != -1
+    let has_begin = gc_jget(raw, "begin") != -1
+    let has_end = gc_jget(raw, "end") != -1
+    if has_match && (has_begin || has_end) {
+        gc_fail(where + ": rule has both match and begin/end")
+        return -1
+    }
+    if has_match {
+        if !gc_jhas_str(raw, "match") {
+            gc_fail(where + ": match is not a string")
+            return -1
+        }
+        let pat = gc_make_pattern(gc_jstr(raw, "match"), where)
+        if pat == -1 {
+            return -1
+        }
+        gc_rule_pat[rule] = pat
+    } else if has_begin && has_end {
+        if !gc_jhas_str(raw, "begin") ||
+            !gc_jhas_str(raw, "end") {
+            gc_fail(where + ": begin/end is not a string")
+            return -1
+        }
+        gc_rule_kind[rule] = 1
+        let bpat = gc_make_pattern(gc_jstr(raw, "begin"), where)
+        if bpat == -1 {
+            return -1
+        }
+        gc_rule_pat[rule] = bpat
+        let epat = gc_make_pattern(gc_jstr(raw, "end"), where)
+        if epat == -1 {
+            return -1
+        }
+        gc_rule_end_pat[rule] = epat
+        let inner_node = gc_jget(raw, "patterns")
+        if inner_node != -1 {
+            if json_kind(inner_node) != 5 {
+                gc_fail(where + ": patterns is not an array")
+                return -1
+            }
+            let inner = gc_flatten(inner_node, where, 0)
+            if gc_failed {
+                return -1
+            }
+            gc_rule_inner_start[rule] = gc_pool_add(inner)
+            gc_rule_inner_count[rule] = len(inner)
+        }
+    } else {
+        gc_fail(where + ": rule needs match or begin+end: " +
+            json_stringify(raw))
+        return -1
+    }
+    let which_keys = ["captures", "beginCaptures", "endCaptures"]
+    let mut which = 0
+    while which < 3 {
+        let caps = gc_jget(raw, which_keys[which])
+        if caps != -1 && json_kind(caps) != 0 {
+            if json_kind(caps) != 6 {
+                gc_fail(where + ": " + which_keys[which] +
+                    " is not an object")
+                return -1
+            }
+            let mut ci = 0
+            while ci < json_len(caps) {
+                let cap = json_child(caps, ci)
+                let num_text = json_key(cap)
+                let mut num = 0
+                let mut numeric = len(num_text) > 0
+                let mut di = 0
+                while di < len(num_text) {
+                    let d = byte_at(num_text, di)
+                    if d < 48 || d > 57 {
+                        numeric = false
+                    } else if num < 1000000 {
+                        num = num * 10 + (d - 48)
+                    }
+                    di += 1
+                }
+                if !numeric {
+                    gc_fail(where + ": capture key " +
+                        gc_repr(num_text) + " is not numeric")
+                    return -1
+                }
+                if json_kind(cap) != 6 {
+                    gc_fail(where + ": capture " + num_text +
+                        " is not an object")
+                    return -1
+                }
+                let mut sub: [int] = []
+                let sub_node = gc_jget(cap, "patterns")
+                if sub_node != -1 && json_kind(sub_node) != 0 &&
+                    json_kind(sub_node) != 5 {
+                    gc_fail(where + ": capture patterns is " +
+                        "not an array")
+                    return -1
+                }
+                if sub_node != -1 && json_kind(sub_node) == 5 &&
+                    json_len(sub_node) > 0 {
+                    for r in gc_flatten(sub_node, where, 0) {
+                        push(sub, r)
+                    }
+                    if gc_failed {
+                        return -1
+                    }
+                }
+                push(gc_cap_rule, rule)
+                push(gc_cap_which, which)
+                push(gc_cap_num, num)
+                push(gc_cap_name, gc_jstr(cap, "name"))
+                push(gc_cap_sub_start, gc_pool_add(sub))
+                push(gc_cap_sub_count, len(sub))
+                ci += 1
+            }
+        }
+        which += 1
+    }
+    let name_node = gc_jget(raw, "name")
+    if name_node != -1 && json_kind(name_node) != 0 {
+        if json_kind(name_node) != 4 {
+            gc_fail(where + ": name is not a string")
+            return -1
+        }
+        if gc_rule_name[rule] != "" &&
+            !gc_scope_ok(gc_rule_name[rule]) {
+            gc_fail(where + ": malformed scope name " +
+                gc_repr(gc_rule_name[rule]))
+            return -1
+        }
+    }
+    return rule
+}
+
+fn gc_flatten(patterns: int, where: string,
+    depth: int) -> [int] {
+    let mut rules: [int] = []
+    if depth > 20 {
+        gc_fail(where + ": include expansion too deep (cycle?)")
+        return rules
+    }
+    if json_kind(patterns) != 5 {
+        gc_fail(where + ": patterns is not an array")
+        return rules
+    }
+    let mut i = 0
+    while i < json_len(patterns) && !gc_failed {
+        let raw = json_child(patterns, i)
+        let here = where + "[" + str(i) + "]"
+        if json_kind(raw) == 6 && gc_jget(raw, "include") != -1 {
+            if !gc_jhas_str(raw, "include") {
+                gc_fail(here + ": include is not a string")
+                return rules
+            }
+            let inc = gc_jstr(raw, "include")
+            let mut sub: [int] = []
+            if inc == "$self" {
+                for r in gc_flatten(
+                    gc_jget(gc_grammar, "patterns"),
+                    here, depth + 1) {
+                    push(sub, r)
+                }
+            } else if starts_with(inc, "#") &&
+                gc_jget(gc_jget(gc_grammar, "repository"),
+                slice(inc, 1, len(inc))) != -1 {
+                let entry = gc_jget(
+                    gc_jget(gc_grammar, "repository"),
+                    slice(inc, 1, len(inc)))
+                let entry_pats = gc_jget(entry, "patterns")
+                if entry_pats != -1 {
+                    for r in gc_flatten(entry_pats, here,
+                        depth + 1) {
+                        push(sub, r)
+                    }
+                }
+            } else {
+                gc_fail(here + ": unresolvable include " +
+                    gc_repr(inc))
+                return rules
+            }
+            for r in sub {
+                push(rules, r)
+            }
+        } else {
+            let rule = gc_make_rule(raw, here)
+            if rule == -1 {
+                return rules
+            }
+            push(rules, rule)
+        }
+        i += 1
+    }
+    return rules
+}
+
+// ---- Tokenizer ----
+
+// Spans for every tokenized line, appended in emit order;
+// later spans win in gc_scope_at, which is how captures
+// override the rule span under them. Scopes are joined
+// with chr(1), which no scope name can contain. gc_stack
+// holds open begin/end rule indices across lines of one
+// fixture.
+let mut gc_span_start = [0]
+let mut gc_span_end = [0]
+let mut gc_span_scopes = [""]
+let mut gc_stack = [0]
+
+fn gc_sep() -> string {
+    return chr(1)
+}
+
+fn gc_scopes_now() -> string {
+    let mut out = "source.ache"
+    for rule in gc_stack {
+        if gc_rule_name[rule] != "" {
+            out += gc_sep() + gc_rule_name[rule]
+        }
+    }
+    return out
+}
+
+fn gc_emit(start: int, end: int, scopes: string) {
+    if end > start {
+        push(gc_span_start, start)
+        push(gc_span_end, end)
+        push(gc_span_scopes, scopes)
+    }
+}
+
+fn gc_emit_captures(rule: int, which: int, scopes: string,
+    line: string) {
+    // Snapshot the match spans: re-tokenizing a capture
+    // overwrites gc_m_start/gc_m_end.
+    let mut caps_start: [int] = []
+    let mut caps_end: [int] = []
+    for v in gc_m_start {
+        push(caps_start, v)
+    }
+    for v in gc_m_end {
+        push(caps_end, v)
+    }
+    let ngroups = gc_m_ngroups
+    let mut last_index = 0
+    let mut gi = 1
+    while gi <= ngroups {
+        if caps_start[gi] != -1 {
+            last_index = gi
+        }
+        gi += 1
+    }
+    // Captures in numeric order, as the Python checker
+    // sorted them.
+    let mut done_below = -1
+    let mut remaining = true
+    while remaining && !gc_failed {
+        remaining = false
+        let mut best = -1
+        let mut ci = 1
+        while ci < len(gc_cap_rule) {
+            if gc_cap_rule[ci] == rule &&
+                gc_cap_which[ci] == which &&
+                gc_cap_num[ci] > done_below &&
+                (best == -1 ||
+                gc_cap_num[ci] < gc_cap_num[best]) {
+                best = ci
+            }
+            ci += 1
+        }
+        if best == -1 {
+            break
+        }
+        remaining = true
+        done_below = gc_cap_num[best]
+        let num = gc_cap_num[best]
+        if num > last_index && num != 0 {
+            continue
+        }
+        if num > ngroups {
+            continue
+        }
+        let s = caps_start[num]
+        let e = caps_end[num]
+        if s < 0 {
+            continue
+        }
+        let mut inner_scopes = scopes
+        if gc_cap_name[best] != "" {
+            inner_scopes += gc_sep() + gc_cap_name[best]
+        }
+        if gc_cap_sub_count[best] > 0 {
+            let text = slice(line, s, e)
+            let sub = gc_pool_list(gc_cap_sub_start[best],
+                gc_cap_sub_count[best])
+            let mark = len(gc_span_start)
+            let mut saved_stack: [int] = []
+            for r in gc_stack {
+                push(saved_stack, r)
+            }
+            clear(gc_stack)
+            gc_tokenize(text, sub)
+            clear(gc_stack)
+            for r in saved_stack {
+                push(gc_stack, r)
+            }
+            if gc_failed {
+                return
+            }
+            // Keep only sub-spans that gained a scope past
+            // the base, re-based onto the capture.
+            let mut kept_start: [int] = []
+            let mut kept_end: [int] = []
+            let mut kept_scopes: [string] = []
+            let mut si = mark
+            while si < len(gc_span_start) {
+                let sc = gc_span_scopes[si]
+                let cut = index_of(sc, gc_sep())
+                if cut != -1 {
+                    push(kept_start, s + gc_span_start[si])
+                    push(kept_end, s + gc_span_end[si])
+                    push(kept_scopes, inner_scopes +
+                        slice(sc, cut, len(sc)))
+                }
+                si += 1
+            }
+            while len(gc_span_start) > mark {
+                pop(gc_span_start)
+                pop(gc_span_end)
+                pop(gc_span_scopes)
+            }
+            let mut ki = 0
+            while ki < len(kept_start) {
+                gc_emit(kept_start[ki], kept_end[ki],
+                    kept_scopes[ki])
+                ki += 1
+            }
+        } else {
+            gc_emit(s, e, inner_scopes)
+        }
+    }
+}
+
+// Tokenize one line, appending spans. gc_stack is mutated
+// and carries open contexts to the next line.
+fn gc_tokenize(line: string, rules: [int]) {
+    let mut pos = 0
+    let mut steps = 0
+    while pos <= len(line) && !gc_failed {
+        steps += 1
+        if steps > 10000 {
+            gc_fail("tokenizer made no progress in " +
+                gc_repr(line))
+            return
+        }
+        // Candidates in order: the open context's end rule
+        // first, then its inner rules; at top level, the
+        // grammar rules. Earliest start wins; ties go to
+        // the end pattern, then to candidate order.
+        let mut cand_rule: [int] = []
+        let mut cand_pat: [int] = []
+        let mut cand_end: [int] = []
+        if len(gc_stack) > 0 {
+            let context = gc_stack[len(gc_stack) - 1]
+            push(cand_rule, context)
+            push(cand_pat, gc_rule_end_pat[context])
+            push(cand_end, 1)
+            let inner = gc_pool_list(
+                gc_rule_inner_start[context],
+                gc_rule_inner_count[context])
+            for r in inner {
+                push(cand_rule, r)
+                push(cand_pat, gc_rule_pat[r])
+                push(cand_end, 0)
+            }
+        } else {
+            for r in rules {
+                push(cand_rule, r)
+                push(cand_pat, gc_rule_pat[r])
+                push(cand_end, 0)
+            }
+        }
+        let mut best = -1
+        let mut best_start = 0
+        let mut best_end = 0
+        let mut best_caps_start: [int] = []
+        let mut best_caps_end: [int] = []
+        let mut best_ngroups = 0
+        let mut order = 0
+        while order < len(cand_rule) {
+            let start = gc_search(cand_pat[order], line, pos)
+            if start != -1 {
+                let mut better = false
+                if best == -1 || start < best_start {
+                    better = true
+                } else if start == best_start &&
+                    cand_end[order] == 1 &&
+                    cand_end[best] == 0 {
+                    better = true
+                }
+                if better {
+                    best = order
+                    best_start = start
+                    best_end = gc_m_end[0]
+                    clear(best_caps_start)
+                    clear(best_caps_end)
+                    for v in gc_m_start {
+                        push(best_caps_start, v)
+                    }
+                    for v in gc_m_end {
+                        push(best_caps_end, v)
+                    }
+                    best_ngroups = gc_m_ngroups
+                }
+            }
+            order += 1
+        }
+        if best == -1 {
+            gc_emit(pos, len(line), gc_scopes_now())
+            break
+        }
+        if best_start > pos {
+            gc_emit(pos, best_start, gc_scopes_now())
+        }
+        clear(gc_m_start)
+        clear(gc_m_end)
+        for v in best_caps_start {
+            push(gc_m_start, v)
+        }
+        for v in best_caps_end {
+            push(gc_m_end, v)
+        }
+        gc_m_ngroups = best_ngroups
+        let rule = cand_rule[best]
+        if cand_end[best] == 1 {
+            gc_emit(best_start, best_end, gc_scopes_now())
+            gc_emit_captures(rule, 2, gc_scopes_now(), line)
+            pop(gc_stack)
+            pos = best_end
+            if best_end == best_start && pos >= len(line) {
+                break
+            }
+            continue
+        }
+        let mut scopes = gc_scopes_now()
+        if gc_rule_name[rule] != "" {
+            scopes += gc_sep() + gc_rule_name[rule]
+        }
+        gc_emit(best_start, best_end, scopes)
+        if gc_rule_kind[rule] == 0 {
+            gc_emit_captures(rule, 0, gc_scopes_now(), line)
+            pos = best_end
+            if best_end == best_start {
+                gc_fail("zero-width match at " + str(pos) +
+                    " in " + gc_repr(line) + " via " +
+                    gc_rule_where[rule])
+                return
+            }
+        } else {
+            gc_emit_captures(rule, 1, gc_scopes_now(), line)
+            push(gc_stack, rule)
+            pos = best_end
+        }
+    }
+}
+
+// Innermost scope stack covering col within one line's
+// span segment; later spans win (captures).
+fn gc_scope_at(seg_start: int, seg_items: int,
+    col: int) -> string {
+    let mut found = "source.ache"
+    let mut i = 0
+    while i < seg_items {
+        if gc_span_start[seg_start + i] <= col &&
+            col < gc_span_end[seg_start + i] {
+            found = gc_span_scopes[seg_start + i]
+        }
+        i += 1
+    }
+    return found
+}
+
+fn gc_scope_has(scopes: string, want: string) -> bool {
+    for s in split(scopes, gc_sep()) {
+        if s == want || starts_with(s, want + ".") {
+            return true
+        }
+    }
+    return false
+}
+
+// ---- Manifest paths and main ----
+
+fn gc_truthy(node: int) -> bool {
+    if node == -1 {
+        return false
+    }
+    let kind = json_kind(node)
+    if kind == 0 {
+        return false
+    }
+    if kind == 1 || kind == 2 {
+        return json_int(node) != 0
+    }
+    if kind == 4 {
+        return len(json_string(node)) > 0
+    }
+    if kind == 5 || kind == 6 {
+        return json_len(node) > 0
+    }
+    return true
+}
+
+fn gc_check_manifest_paths() -> bool {
+    let pkg = gc_load_json(gc_ext + "/package.json")
+    if pkg == -1 {
+        return false
+    }
+    if gc_jstr(pkg, "main") != "./extension.js" {
+        return gc_fail("package.json: main must be " +
+            "./extension.js")
+    }
+    if !is_file(gc_ext + "/extension.js") {
+        return gc_fail("extension.js missing")
+    }
+    let contrib = gc_jget(pkg, "contributes")
+    let langs = gc_jget(contrib, "languages")
+    let mut lang_ok = false
+    if langs != -1 && json_kind(langs) == 5 {
+        let mut i = 0
+        while i < json_len(langs) {
+            let lang = json_child(langs, i)
+            if gc_jstr(lang, "id") == "ache" {
+                let exts = gc_jget(lang, "extensions")
+                if exts != -1 && json_kind(exts) == 5 {
+                    let mut j = 0
+                    while j < json_len(exts) {
+                        let e = json_child(exts, j)
+                        if json_kind(e) == 4 &&
+                            json_string(e) == ".ache" {
+                            lang_ok = true
+                        }
+                        j += 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if !lang_ok {
+        return gc_fail("package.json: no ache language " +
+            "with .ache extension")
+    }
+    let sections = ["grammars", "snippets"]
+    for section in sections {
+        let entries = gc_jget(contrib, section)
+        if entries != -1 && json_kind(entries) == 5 {
+            let mut i = 0
+            while i < json_len(entries) {
+                let rel = gc_jstr(json_child(entries, i), "path")
+                if !is_file(gc_ext + "/" + rel) {
+                    return gc_fail("package.json: " + section +
+                        " path " + rel + " does not exist")
+                }
+                i += 1
+            }
+        }
+    }
+    if langs != -1 && json_kind(langs) == 5 {
+        let mut i = 0
+        while i < json_len(langs) {
+            let rel = gc_jstr(json_child(langs, i),
+                "configuration")
+            if rel != "" && !is_file(gc_ext + "/" + rel) {
+                return gc_fail("package.json: language " +
+                    "configuration " + rel + " missing")
+            }
+            i += 1
+        }
+    }
+    if gc_load_json(gc_ext + "/language-configuration.json") ==
+        -1 {
+        return false
+    }
+    let snippets = gc_load_json(gc_ext + "/snippets/ache.json")
+    if snippets == -1 {
+        return false
+    }
+    if json_kind(snippets) != 6 || json_len(snippets) == 0 {
+        return gc_fail("snippets/ache.json is empty")
+    }
+    let mut i = 0
+    while i < json_len(snippets) {
+        let snip = json_child(snippets, i)
+        if !gc_truthy(gc_jget(snip, "prefix")) ||
+            !gc_truthy(gc_jget(snip, "body")) {
+            return gc_fail("snippet " +
+                gc_repr(json_key(snip)) +
+                " lacks prefix or body")
+        }
+        i += 1
+    }
+    return true
+}
+
+// Fixture cache: lines and their span segments, keyed by
+// the manifest-relative path.
+let mut gc_fix_rel = [""]
+let mut gc_fix_line_start = [0]
+let mut gc_fix_line_count = [0]
+let mut gc_line_text = [""]
+let mut gc_line_span_start = [0]
+let mut gc_line_span_count = [0]
+
+fn gc_load_fixture(rel: string, rules: [int]) -> int {
+    let mut i = 1
+    while i < len(gc_fix_rel) {
+        if gc_fix_rel[i] == rel {
+            return i
+        }
+        i += 1
+    }
+    let path = gc_ext + "/test/" + rel
+    if !is_file(path) {
+        gc_io_fail(path + ": no such file")
+        return -1
+    }
+    let text = read_file(path)
+    // splitlines: \n, \r\n, and \r all end a line, and a
+    // trailing newline does not add an empty last line.
+    let mut fixture_lines: [string] = []
+    let mut start = 0
+    let mut pos = 0
+    while pos < len(text) {
+        let c = byte_at(text, pos)
+        if c == 10 || c == 13 {
+            push(fixture_lines, slice(text, start, pos))
+            if c == 13 && pos + 1 < len(text) &&
+                byte_at(text, pos + 1) == 10 {
+                pos += 1
+            }
+            pos += 1
+            start = pos
+        } else {
+            pos += 1
+        }
+    }
+    if start < len(text) {
+        push(fixture_lines, slice(text, start, len(text)))
+    }
+    push(gc_fix_rel, rel)
+    push(gc_fix_line_start, len(gc_line_text))
+    push(gc_fix_line_count, len(fixture_lines))
+    let fix = len(gc_fix_rel) - 1
+    clear(gc_stack)
+    for line in fixture_lines {
+        push(gc_line_text, line)
+        let seg = len(gc_span_start)
+        gc_tokenize(line, rules)
+        if gc_failed {
+            return -1
+        }
+        push(gc_line_span_start, seg)
+        push(gc_line_span_count, len(gc_span_start) - seg)
+    }
+    return fix
+}
+
+fn gc_run(grammar_path: string) -> int {
+    if !gc_check_manifest_paths() {
+        return -1
+    }
+    gc_grammar = gc_load_json(grammar_path)
+    if gc_grammar == -1 {
+        return -1
+    }
+    if gc_jstr(gc_grammar, "scopeName") != "source.ache" {
+        gc_fail("grammar scopeName must be source.ache")
+        return -1
+    }
+    let patterns = gc_jget(gc_grammar, "patterns")
+    if patterns == -1 || json_kind(patterns) != 5 ||
+        json_len(patterns) == 0 {
+        gc_fail("grammar has no patterns")
+        return -1
+    }
+    let rules = gc_flatten(patterns, "patterns", 0)
+    if gc_failed {
+        return -1
+    }
+    let manifest = gc_load_json(gc_ext + "/test/manifest.json")
+    if manifest == -1 {
+        return -1
+    }
+    let assertions = gc_jget(manifest, "assertions")
+    if assertions == -1 || json_kind(assertions) != 5 ||
+        json_len(assertions) == 0 {
+        gc_fail("manifest has no assertions")
+        return -1
+    }
+    let mut failures: [string] = []
+    let mut ai = 0
+    while ai < json_len(assertions) {
+        let a = json_child(assertions, ai)
+        ai += 1
+        if json_kind(a) != 6 || !gc_jhas_str(a, "file") ||
+            !gc_jhas_str(a, "text") ||
+            !gc_jhas_str(a, "scope") ||
+            gc_jget(a, "line") == -1 ||
+            json_kind(gc_jget(a, "line")) != 2 {
+            push(failures, "FAIL assertion " + str(ai) +
+                " is malformed")
+            continue
+        }
+        let rel = gc_jstr(a, "file")
+        let lineno = json_int(gc_jget(a, "line"))
+        let text = gc_jstr(a, "text")
+        let expected = gc_jstr(a, "scope")
+        let not_scope = gc_jstr(a, "not_scope")
+        let mut occurrence = 1
+        let occ_node = gc_jget(a, "occurrence")
+        if occ_node != -1 && json_kind(occ_node) == 2 {
+            occurrence = json_int(occ_node)
+        }
+        let fix = gc_load_fixture(rel, rules)
+        if fix == -1 {
+            return -1
+        }
+        if lineno < 1 || lineno > gc_fix_line_count[fix] {
+            push(failures, "FAIL " + rel + ":" + str(lineno) +
+                " line out of range")
+            continue
+        }
+        let line_idx = gc_fix_line_start[fix] + lineno - 1
+        let line = gc_line_text[line_idx]
+        let mut start = -1
+        let mut n = 0
+        while n < occurrence {
+            if len(text) == 0 {
+                start = 0
+            } else {
+                start = index_of_from(line, text, start + 1)
+            }
+            if start < 0 {
+                break
+            }
+            n += 1
+        }
+        if start < 0 {
+            push(failures, "FAIL " + rel + ":" + str(lineno) +
+                " " + gc_repr(text) + " occurrence " +
+                str(occurrence) + " not found in " +
+                gc_repr(line))
+            continue
+        }
+        let mut bad_col = -1
+        let mut bad_scopes = ""
+        let mut col = start
+        while col < start + len(text) && bad_col == -1 {
+            let scopes = gc_scope_at(
+                gc_line_span_start[line_idx],
+                gc_line_span_count[line_idx], col)
+            if !gc_scope_has(scopes, expected) {
+                bad_col = col
+                bad_scopes = scopes
+            } else if not_scope != "" &&
+                gc_scope_has(scopes, not_scope) {
+                bad_col = col
+                bad_scopes = scopes
+            }
+            col += 1
+        }
+        if bad_col != -1 {
+            let mut shown = ""
+            let mut first = true
+            for s in split(bad_scopes, gc_sep()) {
+                if !first {
+                    shown += ", "
+                }
+                shown += gc_repr(s)
+                first = false
+            }
+            push(failures, "FAIL " + rel + ":" + str(lineno) +
+                " " + gc_repr(text) + " expected " + expected +
+                ", got [" + shown + "] at column " +
+                str(bad_col) + " in " + gc_repr(line))
+        }
+    }
+    if len(failures) > 0 {
+        for f in failures {
+            print(f)
+        }
+        print("grammar check: " + str(len(failures)) +
+            " failure(s)")
+        return 1
+    }
+    print("PASS vscode grammar: " + str(json_len(assertions)) +
+        " assertions, " + str(len(gc_fix_rel) - 1) +
+        " fixtures")
+    return 0
+}
+
+fn main() {
+    if arg_count() > 2 {
+        eprint("usage: grammarcheck [GRAMMAR-PATH]")
+        exit(2)
+    }
+    if is_file("editors/vscode/package.json") {
+        gc_ext = "editors/vscode"
+    } else if is_file("package.json") &&
+        is_file("syntaxes/ache.tmLanguage.json") {
+        gc_ext = "."
+    } else {
+        eprint("grammar check IO error: run from the " +
+            "repository root or editors/vscode")
+        exit(2)
+    }
+    clear(gc_stack)
+    let mut grammar_path = gc_ext +
+        "/syntaxes/ache.tmLanguage.json"
+    if arg_count() == 2 {
+        grammar_path = arg(1)
+    }
+    let rc = gc_run(grammar_path)
+    if rc == -1 {
+        if gc_err_code == 2 {
+            eprint("grammar check IO error: " + gc_err)
+            exit(2)
+        }
+        print("FAIL vscode grammar: " + gc_err)
+        exit(1)
+    }
+    if rc != 0 {
+        exit(rc)
+    }
+}

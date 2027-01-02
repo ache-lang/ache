@@ -74,10 +74,12 @@ and snippets still work.
 
 Layout: `package.json` (manifest), `extension.js` (a dependency-free
 LSP client), `syntaxes/` (grammar), `language-configuration.json`,
-`snippets/`, and `test/` (grammar fixtures and checker).
+`snippets/`, and `test/` (grammar fixtures and the
+scope-assertion manifest).
 
-Run the grammar tests with `python3 test/check_grammar.py` from this
-directory; they also run as part of the repository test suite.
+The grammar tests are `tests/grammarcheck.ache` in the repository
+root, built over `std/json.ache` and `std/regex.ache`; they run as
+part of the repository test suite (`tests/run.sh`).
 Inspect the package contents with `npx @vscode/vsce ls` before
 sharing a `.vsix`.
 

@@ -75,7 +75,7 @@ def load_json_strict(f):
     first-wins reader) would verify here while meaning
     something else to another parser. Integrity files get
     exactly one value per key, like tomllib gives ache.toml
-    and check_grammar.py gives the VS Code manifests."""
+    and json_parse_strict gives the VS Code manifests."""
     def no_dupes(pairs):
         obj = {}
         for key, value in pairs:

@@ -30,7 +30,7 @@ pass	tests/run.sh	PASS lsp driver
 pass	tests/lspdriver.ache	PASS lsp framing, diagnostics, hover, symbols, formatting
 pass	tests/run.sh	PASS pkg driver
 pass	tests/pkgdriver.ache	PASS pkg manifest, vendor, lockfile, git, verify, cycle/conflict/injection rejection
-conditional	tests/run.sh	PASS vscode grammar	SKIP vscode grammar
+pass	tests/run.sh	PASS vscode grammar
 conditional	tests/run.sh	PASS vscode extension.js syntax	SKIP vscode extension.js syntax
 pass	tests/run.sh	PASS loader context validation
 pass	tests/run.sh	PASS loader name classes

@@ -13078,16 +13078,44 @@ else
 fi
 echo "PASS pkg driver"
 # VS Code extension: JSON is strict, and the TextMate grammar
-# tokenizes its fixtures to the asserted scopes. The manifest
-# file/id/path checks live in tests/run.ache. python3/node
-# checks are guarded like the pty check above.
-if command -v python3 > /dev/null 2>&1; then
-    $TO python3 editors/vscode/test/check_grammar.py \
-        || { echo "FAIL vscode grammar"; exit 1; }
-    echo "PASS vscode grammar"
-else
-    echo "SKIP vscode grammar (python3 not found)"
-fi
+# tokenizes its fixtures to the asserted scopes. The checker
+# is tests/grammarcheck.ache, built by concatenation over
+# std/json.ache (json_parse_strict rejects duplicate keys in
+# every manifest) and std/regex.ache (with an explicit
+# scanner for the grammar's lookahead/lookbehind patterns).
+# The manifest file/id/path checks also live in
+# tests/run.ache. The node check below stays guarded like
+# the pty check above.
+cat std/json.ache std/regex.ache tests/grammarcheck.ache \
+    > "$T/ache-grammarcheck.ache"
+"$SEED" build "$T/ache-grammarcheck.ache" \
+    -o "$T/ache-grammarcheck" \
+    || { echo "FAIL tests/grammarcheck.ache build"; exit 1; }
+$TO "$T/ache-grammarcheck" \
+    || { echo "FAIL vscode grammar"; exit 1; }
+printf '{"scopeName":"source.ache","scopeName":"x","patterns":[]}\n' \
+    > "$T/ache-bad-grammar.json"
+expect_fail 1 "vscode grammar duplicate key" \
+    "$T/ache-grammarcheck" "$T/ache-bad-grammar.json" \
+    > "$T/ache-bad-grammar.out" 2>/dev/null
+grep -q "duplicate key 'scopeName'" "$T/ache-bad-grammar.out" \
+    || { echo "FAIL vscode grammar duplicate key message"; exit 1; }
+printf '{"scopeName":"source.ache","patterns":[{"match":"\\\\Gfoo"}]}\n' \
+    > "$T/ache-bad-grammar.json"
+expect_fail 1 "vscode grammar unsupported construct" \
+    "$T/ache-grammarcheck" "$T/ache-bad-grammar.json" \
+    > "$T/ache-bad-grammar.out" 2>/dev/null
+grep -q "unsupported construct" "$T/ache-bad-grammar.out" \
+    || { echo "FAIL vscode grammar unsupported message"; exit 1; }
+sed 's/keyword\.control\.conditional/keyword.other/' \
+    editors/vscode/syntaxes/ache.tmLanguage.json \
+    > "$T/ache-bad-grammar.json"
+expect_fail 1 "vscode grammar assertion failure" \
+    "$T/ache-grammarcheck" "$T/ache-bad-grammar.json" \
+    > "$T/ache-bad-grammar.out" 2>/dev/null
+grep -q "grammar check:" "$T/ache-bad-grammar.out" \
+    || { echo "FAIL vscode grammar assertion message"; exit 1; }
+echo "PASS vscode grammar"
 if command -v node > /dev/null 2>&1; then
     node --check editors/vscode/extension.js \
         || { echo "FAIL vscode extension.js syntax"; exit 1; }
