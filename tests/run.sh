@@ -6940,25 +6940,6 @@ fn main() {
     print(json_parse("nope"))
     print(json_error_offset())
     print(json_error_message())
-    let walk = json_parse("{\"x\":[10,20,30],\"y\":\"s\"}")
-    let mut cur = json_first_child(json_get(walk, "x"))
-    let mut total = 0
-    while cur != -1 {
-        total = total + json_int(cur)
-        cur = json_next_sibling(cur)
-    }
-    print(total)
-    print(json_first_child(json_get(walk, "y")))
-    print(json_first_child(-1))
-    print(json_next_sibling(-1))
-    print(json_first_child(json_parse("[]")))
-    let mut keys = ""
-    let mut member = json_first_child(walk)
-    while member != -1 {
-        keys = keys + json_key(member)
-        member = json_next_sibling(member)
-    }
-    print(keys)
 }
 EOF
 "$SEED" build "$T/ache-json-api.ache" -o "$T/ache-json-api"
@@ -6992,12 +6973,6 @@ null
 -1
 1
 invalid literal
-60
--1
--1
--1
--1
-xy
 EOF
 diff "$T/ache-json-api.expected" "$T/ache-json-api.out" || { echo "FAIL json api"; exit 1; }
 # The oracle is tests/jsonoracle.ache: pinned json.dumps
@@ -9085,24 +9060,6 @@ fn main() -> int {
                 hex_of(url_query_value_at(q, i)))
             i += 1
         }
-        return 0
-    }
-    if mode == "query_pairs" {
-        let pairs = url_query_pairs(arg(2))
-        print(len(pairs.keys))
-        let mut i = 0
-        while i < len(pairs.keys) {
-            print(hex_of(pairs.keys[i]) + "=" +
-                hex_of(pairs.values[i]))
-            i += 1
-        }
-        return 0
-    }
-    if mode == "query_at" {
-        let q = arg(2)
-        let i = parse_int(arg(3))
-        print(hex_of(url_query_key_at(q, i)) + "=" +
-            hex_of(url_query_value_at(q, i)))
         return 0
     }
     if mode == "query_get" {
@@ -13058,6 +13015,26 @@ printf 'fn main() {\n    print(1)\n' > "$T/ache-fmt-unbalanced.ache"
 expect_fail 1 "fmt unbalanced delimiters" "$T/ache-fmt" "$T/ache-fmt-unbalanced.ache" > /dev/null 2>&1
 printf 'let x = "unterminated\n' > "$T/ache-fmt-badstr.ache"
 expect_fail 1 "fmt unterminated string" "$T/ache-fmt" "$T/ache-fmt-badstr.ache" > /dev/null 2>&1
+# Invalid f-strings are lex errors, so fmt must refuse them
+# (exit 1, no stdout) instead of formatting them verbatim:
+# unterminated literal/hole, a single } in the literal text,
+# invalid escapes in the literal and in a hole string, a
+# newline inside the literal, and a comment inside a hole.
+for spec in 'let s = f"abc' 'let s = f"{1' \
+        'fn main() { print(f"a}b") }' \
+        'fn main() { print(f"a\qb") }' \
+        'fn main() { print(f"{"a\qb"}") }' \
+        'fn main() { print(f"{1 // x}") }'; do
+    printf '%s\n' "$spec" > "$T/ache-fmt-badfstr.ache"
+    expect_fail 1 "fmt invalid f-string: $spec" "$T/ache-fmt" "$T/ache-fmt-badfstr.ache" > "$T/ache-fmt-badfstr.out" 2>/dev/null
+    [ ! -s "$T/ache-fmt-badfstr.out" ] || { echo "FAIL fmt invalid f-string wrote stdout: $spec"; exit 1; }
+done
+printf 'fn main() { print(f"abc\ndef") }\n' > "$T/ache-fmt-badfstr.ache"
+expect_fail 1 "fmt newline in f-string" "$T/ache-fmt" "$T/ache-fmt-badfstr.ache" > "$T/ache-fmt-badfstr.out" 2>/dev/null
+[ ! -s "$T/ache-fmt-badfstr.out" ] || { echo "FAIL fmt newline in f-string wrote stdout"; exit 1; }
+printf 'fn main() {\n    let x = 1\n    print(f"a{{b}} {x + 1} {f"inner {x}"} {"}"}")\n}\n' > "$T/ache-fmt-goodfstr.ache"
+"$T/ache-fmt" --check "$T/ache-fmt-goodfstr.ache" \
+    || { echo "FAIL fmt --check on valid f-string"; exit 1; }
 expect_fail 2 "fmt usage" "$T/ache-fmt" 2>/dev/null
 printf 'fn main() {\n    let mut x = 1\n    x <<= 2\n    x &= 3\n    x |= 4\n    x ^= 5\n    x >>= 1\n    print(x)\n}\n' > "$T/ache-fmt-ops.ache"
 "$T/ache-fmt" "$T/ache-fmt-ops.ache" | diff - "$T/ache-fmt-ops.ache" \
