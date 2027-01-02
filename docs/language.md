@@ -775,13 +775,15 @@ limits in detail; the short version:
   `read_file` / `write_file` / `mkdir` / `list_dir` builtins:
   `fs_ensure_dir` (mkdir -p), `fs_write_atomic`, `fs_copy_text`,
   `fs_move`, `fs_walk` / `fs_find_ext` / `fs_dir_size`,
-  `fs_glob`, `fs_join_under`, `fs_expand_user`, and
-  `fs_env_int_or` / `fs_env_bool_or` style fallbacks. Stateless,
-  errors as values: filesystem failure is `false`, `""` or the
-  caller's fallback, never a trap. Listings are newline-joined
-  strings, probes follow symlinks, and there is deliberately no
-  recursive delete, because without an lstat builtin it would
-  delete through a symlinked directory.
+  `fs_remove_tree`, `fs_glob`, `fs_join_under`, `fs_expand_user`,
+  and `fs_env_int_or` / `fs_env_bool_or` style fallbacks.
+  Stateless, errors as values: filesystem failure is `false`,
+  `""` or the caller's fallback, never a trap. Listings are
+  newline-joined strings; the walk, sizing and recursive
+  delete never follow a symlink below the path the caller
+  named, so a symlink cycle cannot loop them and
+  `fs_remove_tree` unlinks a link instead of deleting its
+  target.
 
 - `std/url.ache` -- URL splitting, building, joining,
   percent-encoding and query strings: `url_split` /
