@@ -284,7 +284,10 @@ See the bootstrap contract below.)
   second builds the path/git fixtures under scratch
   and runs each child with an emptied environment.
   The programs they drive, `tools/ache-lsp` and
-  `tools/ache-pkg`, are still Python, as are the MCP
+  `tools/ache-pkg`, are still Python (except
+  `tools/pkg-verify.ache`, the Ache port of `ache-pkg
+  verify`, which the pkg driver also builds and runs),
+  as are the MCP
   server and its converters under `tools/ache-mcp/`
   (including the `.py` sample libraries, which are
   conversion inputs, not drivers). Two Python test

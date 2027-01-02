@@ -1,0 +1,2736 @@
+// Offline package verification, written in Ache.
+//
+// This is the first piece of tools/ache-pkg (the Python
+// package manager) ported to Ache: the `verify` command,
+// which is the offline half of the --locked contract. It
+// reads only ache.toml, ache.lock, and the vendored tree
+// under .ache-deps/ in the current directory, re-hashes
+// every vendored dependency, and reports every way the
+// three disagree. It never touches the network, never
+// resolves a path or git source, and never writes
+// anything: fetch/update stay Python for now, and build
+// (which shells out to the compiler) stays with them.
+//
+// Behavior matches `ache-pkg verify` case for case: the
+// same checks in the same order, the same problem lines
+// ("error[integrity]: ..." then a summary), the same
+// "ok: N packages verified" on success, and the same exit
+// codes (0 ok, 1 manifest/integrity error, 2 usage/IO).
+// That includes the strictness the Python tool relies on
+// tomllib and a duplicate-rejecting JSON reader for:
+// duplicate keys anywhere in ache.toml, ache.lock, or a
+// vendor marker are errors, never first- or last-wins;
+// unknown manifest keys are errors; a git lock entry must
+// pin a full commit and a path entry must pin none.
+//
+// Deliberate divergences, all fail-closed (this tool
+// rejects, never misreads):
+// - TOML array-of-tables headers ([[x]]) and a NUL byte
+//   anywhere are parse errors. tomllib rejects NUL too;
+//   [[x]] could only produce an unknown-key or type error
+//   under this schema anyway.
+// - A JSON string containing U+0000 is corrupt here;
+//   Python accepts it and then fails the same checks on
+//   the value. Ache strings cannot hold a NUL byte.
+// - An entry path that reaches its file through a
+//   symlinked directory inside the package is refused as
+//   escaping, even if the link points back inside.
+//   Python resolves the real path and allows that case;
+//   there is no realpath builtin yet.
+// - Parse error wording after "error: <path>: " is this
+//   tool's own, not tomllib's or json's. The duplicate-key
+//   detail in a lockfile matches Python's exactly.
+//
+// Usage: pkg-verify   (in the package directory; no args)
+
+let mut g_err = ""
+let mut g_code = 1
+
+fn set_err(msg: string, code: int) -> bool {
+    g_err = msg
+    g_code = code
+    return false
+}
+
+// ---- small helpers ----
+
+fn is_lower_b(c: int) -> bool {
+    return c >= 97 && c <= 122
+}
+
+fn is_digit_b(c: int) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn is_hex_lower(c: int) -> bool {
+    return is_digit_b(c) || (c >= 97 && c <= 102)
+}
+
+fn all_bytes(s: string, lo: int, hi: int) -> bool {
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c < lo || c > hi {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// ^[a-z][a-z0-9_]{0,63}$ and not a reserved name.
+fn valid_name(s: string) -> bool {
+    if len(s) < 1 || len(s) > 64 {
+        return false
+    }
+    if !is_lower_b(byte_at(s, 0)) {
+        return false
+    }
+    let mut i = 1
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if !is_lower_b(c) && !is_digit_b(c) && c != 95 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn reserved_name(s: string) -> bool {
+    return s == "std" || s == "ache"
+}
+
+// Strict SemVer core with optional prerelease/build, the
+// Python VERSION_RE: no leading zeros in the core, dot
+// separated [0-9A-Za-z-] identifiers after - and +.
+fn valid_version(s: string) -> bool {
+    let mut i = 0
+    let mut part = 0
+    while part < 3 {
+        let start = i
+        while i < len(s) && is_digit_b(byte_at(s, i)) {
+            i += 1
+        }
+        if i == start {
+            return false
+        }
+        if i - start > 1 && byte_at(s, start) == 48 {
+            return false
+        }
+        part += 1
+        if part < 3 {
+            if i >= len(s) || byte_at(s, i) != 46 {
+                return false
+            }
+            i += 1
+        }
+    }
+    if i < len(s) && byte_at(s, i) == 45 {
+        i += 1
+        let start = i
+        while i < len(s) {
+            let c = byte_at(s, i)
+            if is_digit_b(c) || is_lower_b(c) ||
+                (c >= 65 && c <= 90) || c == 45 || c == 46 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == start {
+            return false
+        }
+    }
+    if i < len(s) && byte_at(s, i) == 43 {
+        i += 1
+        let start = i
+        while i < len(s) {
+            let c = byte_at(s, i)
+            if is_digit_b(c) || is_lower_b(c) ||
+                (c >= 65 && c <= 90) || c == 45 || c == 46 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == start {
+            return false
+        }
+    }
+    return i == len(s)
+}
+
+fn valid_checksum(s: string) -> bool {
+    if len(s) != 71 || !starts_with(s, "sha256:") {
+        return false
+    }
+    let mut i = 7
+    while i < len(s) {
+        if !is_hex_lower(byte_at(s, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn valid_commit(s: string) -> bool {
+    if len(s) != 40 && len(s) != 64 {
+        return false
+    }
+    let mut i = 0
+    while i < len(s) {
+        if !is_hex_lower(byte_at(s, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Python %r for the strings that reach an error message:
+// single quotes unless the value holds one and no double
+// quote, backslash escapes for the usual controls.
+fn py_repr(s: string) -> string {
+    let mut quote = "'"
+    if contains(s, "'") && !contains(s, "\"") {
+        quote = "\""
+    }
+    let mut out = quote
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c == 92 {
+            out += "\\\\"
+        } else if chr(c) == quote {
+            out += "\\" + quote
+        } else if c == 10 {
+            out += "\\n"
+        } else if c == 13 {
+            out += "\\r"
+        } else if c == 9 {
+            out += "\\t"
+        } else if c < 32 || c == 127 {
+            out += "\\x" + slice("0123456789abcdef", c / 16,
+                c / 16 + 1) + slice("0123456789abcdef", c % 16,
+                c % 16 + 1)
+        } else {
+            out += slice(s, i, i + 1)
+        }
+        i += 1
+    }
+    return out + quote
+}
+
+// Strict UTF-8 over raw bytes, rejecting overlong forms,
+// surrogates, and values past U+10FFFF, like Python's
+// decoder. A BOM is not stripped; callers reject it.
+fn valid_utf8(data: [int]) -> bool {
+    let mut i = 0
+    while i < len(data) {
+        let c = data[i]
+        if c < 128 {
+            i += 1
+        } else if c >= 194 && c <= 223 {
+            if i + 1 >= len(data) || data[i + 1] < 128 ||
+                data[i + 1] > 191 {
+                return false
+            }
+            i += 2
+        } else if c >= 224 && c <= 239 {
+            if i + 2 >= len(data) {
+                return false
+            }
+            let lo = 128
+            let mut hi = 191
+            if c == 224 {
+                hi = 191
+            }
+            let mut second_lo = lo
+            if c == 224 {
+                second_lo = 160
+            }
+            if c == 237 {
+                hi = 159
+            }
+            if data[i + 1] < second_lo || data[i + 1] > hi ||
+                data[i + 2] < 128 || data[i + 2] > 191 {
+                return false
+            }
+            i += 3
+        } else if c >= 240 && c <= 244 {
+            if i + 3 >= len(data) {
+                return false
+            }
+            let mut second_lo = 128
+            let mut second_hi = 191
+            if c == 240 {
+                second_lo = 144
+            }
+            if c == 244 {
+                second_hi = 143
+            }
+            if data[i + 1] < second_lo ||
+                data[i + 1] > second_hi ||
+                data[i + 2] < 128 || data[i + 2] > 191 ||
+                data[i + 3] < 128 || data[i + 3] > 191 {
+                return false
+            }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fn has_bom(data: [int]) -> bool {
+    return len(data) >= 3 && data[0] == 239 &&
+        data[1] == 187 && data[2] == 191
+}
+
+fn has_nul(data: [int]) -> bool {
+    let mut i = 0
+    while i < len(data) {
+        if data[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Append the UTF-8 encoding of a codepoint to a byte list.
+// Callers have already rejected NUL and surrogates.
+fn push_utf8(out: [int], cp: int) -> [int] {
+    let mut bytes = copy(out)
+    if cp < 128 {
+        push(bytes, cp)
+    } else if cp < 2048 {
+        push(bytes, 192 | (cp >> 6))
+        push(bytes, 128 | (cp & 63))
+    } else if cp < 65536 {
+        push(bytes, 224 | (cp >> 12))
+        push(bytes, 128 | ((cp >> 6) & 63))
+        push(bytes, 128 | (cp & 63))
+    } else {
+        push(bytes, 240 | (cp >> 18))
+        push(bytes, 128 | ((cp >> 12) & 63))
+        push(bytes, 128 | ((cp >> 6) & 63))
+        push(bytes, 128 | (cp & 63))
+    }
+    return bytes
+}
+
+// ---- SHA-256 over byte arrays (FIPS 180-4) ----
+// The content hash framing contains NUL bytes, so it
+// cannot go through a string hash; bytes it is. Same
+// construction as std/crypto.ache's crypto_sha256, kept
+// local so this tool is one standalone file like fmt.
+
+fn rotr32(x: int, n: int) -> int {
+    return ((x >> n) | (x << (32 - n))) & 4294967295
+}
+
+fn sha256_hex(data: [int]) -> string {
+    let k = [
+        1116352408, 1899447441, 3049323471, 3921009573,
+        961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628,
+        770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877,
+        958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+        ]
+    let mut h = [1779033703, 3144134277, 1013904242,
+        2773480762, 1359893119, 2600822924, 528734635,
+        1541459225]
+    let n = len(data)
+    let mut total = n + 9
+    let rem = total % 64
+    if rem != 0 {
+        total += 64 - rem
+    }
+    let mut w = [0]
+    let mut fill = 1
+    while fill < 64 {
+        push(w, 0)
+        fill += 1
+    }
+    let mut block = 0
+    while block < total {
+        let mut t = 0
+        while t < 16 {
+            let mut word = 0
+            let mut j = 0
+            while j < 4 {
+                let idx = block + t * 4 + j
+                let mut byte = 0
+                if idx < n {
+                    byte = data[idx]
+                } else if idx == n {
+                    byte = 128
+                } else if idx >= total - 8 {
+                    byte = ((n * 8) >>
+                        ((total - 1 - idx) * 8)) & 255
+                }
+                word = (word << 8) | byte
+                j += 1
+            }
+            w[t] = word
+            t += 1
+        }
+        while t < 64 {
+            let x = w[t - 15]
+            let y = w[t - 2]
+            let s0 = rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3)
+            let s1 = rotr32(y, 17) ^ rotr32(y, 19) ^ (y >> 10)
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) &
+                4294967295
+            t += 1
+        }
+        let mut a = h[0]
+        let mut b = h[1]
+        let mut c = h[2]
+        let mut d = h[3]
+        let mut e = h[4]
+        let mut f = h[5]
+        let mut g = h[6]
+        let mut hh = h[7]
+        t = 0
+        while t < 64 {
+            let big_s1 = rotr32(e, 6) ^ rotr32(e, 11) ^
+                rotr32(e, 25)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = (hh + big_s1 + ch + k[t] + w[t]) &
+                4294967295
+            let big_s0 = rotr32(a, 2) ^ rotr32(a, 13) ^
+                rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = (big_s0 + maj) & 4294967295
+            hh = g
+            g = f
+            f = e
+            e = (d + temp1) & 4294967295
+            d = c
+            c = b
+            b = a
+            a = (temp1 + temp2) & 4294967295
+            t += 1
+        }
+        h[0] = (h[0] + a) & 4294967295
+        h[1] = (h[1] + b) & 4294967295
+        h[2] = (h[2] + c) & 4294967295
+        h[3] = (h[3] + d) & 4294967295
+        h[4] = (h[4] + e) & 4294967295
+        h[5] = (h[5] + f) & 4294967295
+        h[6] = (h[6] + g) & 4294967295
+        h[7] = (h[7] + hh) & 4294967295
+        block += 64
+    }
+    let mut out = ""
+    let mut i = 0
+    while i < 8 {
+        let mut shift = 28
+        while shift >= 0 {
+            let nib = (h[i] >> shift) & 15
+            out += slice("0123456789abcdef", nib, nib + 1)
+            shift -= 4
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- TOML manifest parsing ----
+// A strict subset of TOML 1.0 covering what a manifest
+// can mean under this schema, with tomllib's duplicate
+// rules: no key defined twice, no extending an inline
+// table, no header for a table a dotted key created.
+// Values land in a flat entry list keyed by encoded path;
+// only kind and string value matter to validation.
+
+let mut t_src = ""
+let mut t_pos = 0
+let mut t_label = ""
+let mut e_path = [""]
+let mut e_kind = [""]
+let mut e_val = [""]
+let mut e_last = [""]
+let mut e_parent = [""]
+let mut e_depth = [0]
+let mut e_index = map_new()
+let mut f_explicit = map_new()
+let mut f_inline = map_new()
+let mut f_dotted = map_new()
+let mut k_segs = [""]
+let mut s_val = ""
+
+fn t_err(detail: string) -> bool {
+    return set_err("error: " + t_label + ": " + detail, 1)
+}
+
+fn enc_segs(segs: [string], upto: int) -> string {
+    let mut out = ""
+    let mut i = 0
+    while i < upto {
+        out += str(len(segs[i])) + ":" + segs[i] + ";"
+        i += 1
+    }
+    return out
+}
+
+fn enc_full(segs: [string]) -> string {
+    return enc_segs(segs, len(segs))
+}
+
+fn entry_at(enc: string) -> int {
+    if map_has(e_index, enc) {
+        return map_get(e_index, enc) - 1
+    }
+    return -1
+}
+
+fn create_entry(segs: [string], kind: string, val: string) {
+    let enc = enc_full(segs)
+    push(e_path, enc)
+    push(e_kind, kind)
+    push(e_val, val)
+    push(e_last, segs[len(segs) - 1])
+    push(e_parent, enc_segs(segs, len(segs) - 1))
+    push(e_depth, len(segs))
+    map_set(e_index, enc, len(e_path))
+}
+
+fn t_peek() -> int {
+    if t_pos >= len(t_src) {
+        return -1
+    }
+    return byte_at(t_src, t_pos)
+}
+
+fn t_skip_ws() {
+    while t_pos < len(t_src) {
+        let c = byte_at(t_src, t_pos)
+        if c == 32 || c == 9 {
+            t_pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+// Whitespace, newlines, and whole comments. Used between
+// entries and inside arrays, never inside an inline table.
+fn t_skip_blank() {
+    while t_pos < len(t_src) {
+        let c = byte_at(t_src, t_pos)
+        if c == 32 || c == 9 || c == 10 {
+            t_pos += 1
+        } else if c == 13 && t_pos + 1 < len(t_src) &&
+            byte_at(t_src, t_pos + 1) == 10 {
+            t_pos += 2
+        } else if c == 35 {
+            while t_pos < len(t_src) &&
+                byte_at(t_src, t_pos) != 10 {
+                t_pos += 1
+            }
+        } else {
+            return
+        }
+    }
+}
+
+// After a header or key/value pair: optional comment, then
+// a newline or end of input. Anything else is junk.
+fn t_end_of_line() -> bool {
+    t_skip_ws()
+    if t_peek() == 35 {
+        while t_pos < len(t_src) &&
+            byte_at(t_src, t_pos) != 10 {
+            t_pos += 1
+        }
+    }
+    if t_pos >= len(t_src) {
+        return true
+    }
+    let c = byte_at(t_src, t_pos)
+    if c == 10 {
+        t_pos += 1
+        return true
+    }
+    if c == 13 && t_pos + 1 < len(t_src) &&
+        byte_at(t_src, t_pos + 1) == 10 {
+        t_pos += 2
+        return true
+    }
+    return t_err("expected newline at byte " + str(t_pos))
+}
+
+fn hex_val(c: int) -> int {
+    if is_digit_b(c) {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return -1
+}
+
+// One \uXXXX or \UXXXXXXXX body (the u/U already eaten).
+fn t_unicode_escape(digits: int) -> int {
+    let mut cp = 0
+    let mut i = 0
+    while i < digits {
+        if t_pos >= len(t_src) {
+            return -1
+        }
+        let v = hex_val(byte_at(t_src, t_pos))
+        if v < 0 {
+            return -1
+        }
+        cp = cp * 16 + v
+        t_pos += 1
+        i += 1
+    }
+    if cp == 0 || cp > 1114111 ||
+        (cp >= 55296 && cp <= 57343) {
+        return -1
+    }
+    return cp
+}
+
+// Basic string body after the opening quote; multiline
+// when the opener was """. Result in s_val.
+fn t_basic_string(multiline: bool) -> bool {
+    let mut bytes = [0]
+    clear(bytes)
+    if multiline {
+        // A newline right after the opener is trimmed.
+        if t_peek() == 10 {
+            t_pos += 1
+        } else if t_peek() == 13 && t_pos + 1 < len(t_src) &&
+            byte_at(t_src, t_pos + 1) == 10 {
+            t_pos += 2
+        }
+    }
+    while t_pos < len(t_src) {
+        let c = byte_at(t_src, t_pos)
+        if c == 34 {
+            if !multiline {
+                t_pos += 1
+                s_val = from_bytes(bytes)
+                return true
+            }
+            let mut run = 0
+            while t_pos + run < len(t_src) &&
+                byte_at(t_src, t_pos + run) == 34 {
+                run += 1
+            }
+            if run >= 3 {
+                if run > 5 {
+                    return t_err("too many quotes in " +
+                        "multiline string")
+                }
+                let mut extra = run - 3
+                while extra > 0 {
+                    push(bytes, 34)
+                    extra -= 1
+                }
+                t_pos += run
+                s_val = from_bytes(bytes)
+                return true
+            }
+            push(bytes, 34)
+            t_pos += 1
+        } else if c == 92 {
+            t_pos += 1
+            if t_pos >= len(t_src) {
+                return t_err("unterminated string")
+            }
+            let e = byte_at(t_src, t_pos)
+            if multiline && (e == 10 || e == 32 || e == 9 ||
+                e == 13) {
+                // Line-ending backslash: skip whitespace
+                // through the next newline and beyond.
+                let mut saw_newline = false
+                while t_pos < len(t_src) {
+                    let w = byte_at(t_src, t_pos)
+                    if w == 10 {
+                        saw_newline = true
+                        t_pos += 1
+                    } else if w == 32 || w == 9 || w == 13 {
+                        t_pos += 1
+                    } else {
+                        break
+                    }
+                }
+                if !saw_newline {
+                    return t_err("invalid escape sequence")
+                }
+            } else {
+                t_pos += 1
+                if e == 98 {
+                    push(bytes, 8)
+                } else if e == 116 {
+                    push(bytes, 9)
+                } else if e == 110 {
+                    push(bytes, 10)
+                } else if e == 102 {
+                    push(bytes, 12)
+                } else if e == 114 {
+                    push(bytes, 13)
+                } else if e == 34 {
+                    push(bytes, 34)
+                } else if e == 92 {
+                    push(bytes, 92)
+                } else if e == 117 || e == 85 {
+                    let digits = 4
+                    let mut nd = digits
+                    if e == 85 {
+                        nd = 8
+                    }
+                    let cp = t_unicode_escape(nd)
+                    if cp < 0 {
+                        return t_err("invalid unicode escape")
+                    }
+                    bytes = copy(push_utf8(bytes, cp))
+                } else {
+                    return t_err("invalid escape sequence")
+                }
+            }
+        } else if c == 10 || c == 13 {
+            if !multiline {
+                return t_err("unterminated string")
+            }
+            if c == 13 {
+                if t_pos + 1 < len(t_src) &&
+                    byte_at(t_src, t_pos + 1) == 10 {
+                    t_pos += 1
+                } else {
+                    return t_err("bare carriage return")
+                }
+            }
+            push(bytes, 10)
+            t_pos += 1
+        } else if (c < 32 && c != 9) || c == 127 {
+            return t_err("control character in string")
+        } else {
+            push(bytes, c)
+            t_pos += 1
+        }
+    }
+    return t_err("unterminated string")
+}
+
+// Literal string body after the opening quote.
+fn t_literal_string(multiline: bool) -> bool {
+    let mut bytes = [0]
+    clear(bytes)
+    if multiline {
+        if t_peek() == 10 {
+            t_pos += 1
+        } else if t_peek() == 13 && t_pos + 1 < len(t_src) &&
+            byte_at(t_src, t_pos + 1) == 10 {
+            t_pos += 2
+        }
+    }
+    while t_pos < len(t_src) {
+        let c = byte_at(t_src, t_pos)
+        if c == 39 {
+            if !multiline {
+                t_pos += 1
+                s_val = from_bytes(bytes)
+                return true
+            }
+            let mut run = 0
+            while t_pos + run < len(t_src) &&
+                byte_at(t_src, t_pos + run) == 39 {
+                run += 1
+            }
+            if run >= 3 {
+                if run > 5 {
+                    return t_err("too many quotes in " +
+                        "multiline string")
+                }
+                let mut extra = run - 3
+                while extra > 0 {
+                    push(bytes, 39)
+                    extra -= 1
+                }
+                t_pos += run
+                s_val = from_bytes(bytes)
+                return true
+            }
+            push(bytes, 39)
+            t_pos += 1
+        } else if c == 10 || c == 13 {
+            if !multiline {
+                return t_err("unterminated string")
+            }
+            if c == 13 {
+                if t_pos + 1 < len(t_src) &&
+                    byte_at(t_src, t_pos + 1) == 10 {
+                    t_pos += 1
+                } else {
+                    return t_err("bare carriage return")
+                }
+            }
+            push(bytes, 10)
+            t_pos += 1
+        } else if (c < 32 && c != 9) || c == 127 {
+            return t_err("control character in string")
+        } else {
+            push(bytes, c)
+            t_pos += 1
+        }
+    }
+    return t_err("unterminated string")
+}
+
+// A string value at the cursor (quote not yet eaten).
+fn t_string() -> bool {
+    let q = t_peek()
+    let mut run = 0
+    while t_pos + run < len(t_src) &&
+        byte_at(t_src, t_pos + run) == q {
+        run += 1
+    }
+    if run >= 3 {
+        t_pos += 3
+        if q == 34 {
+            return t_basic_string(true)
+        }
+        return t_literal_string(true)
+    }
+    t_pos += 1
+    if q == 34 {
+        return t_basic_string(false)
+    }
+    return t_literal_string(false)
+}
+
+// Dotted key at the cursor into k_segs.
+fn t_keypath() -> bool {
+    clear(k_segs)
+    while true {
+        t_skip_ws()
+        let c = t_peek()
+        if c == 34 || c == 39 {
+            // Quoted key: single line only, no """.
+            if t_pos + 2 < len(t_src) &&
+                byte_at(t_src, t_pos + 1) == c &&
+                byte_at(t_src, t_pos + 2) == c {
+                return t_err("multiline string as key")
+            }
+            t_pos += 1
+            let mut ok = false
+            if c == 34 {
+                ok = t_basic_string(false)
+            } else {
+                ok = t_literal_string(false)
+            }
+            if !ok {
+                return false
+            }
+            push(k_segs, s_val)
+        } else {
+            let start = t_pos
+            while t_pos < len(t_src) {
+                let b = byte_at(t_src, t_pos)
+                if is_lower_b(b) || (b >= 65 && b <= 90) ||
+                    is_digit_b(b) || b == 95 || b == 45 {
+                    t_pos += 1
+                } else {
+                    break
+                }
+            }
+            if t_pos == start {
+                return t_err("expected a key at byte " +
+                    str(t_pos))
+            }
+            push(k_segs, slice(t_src, start, t_pos))
+        }
+        t_skip_ws()
+        if t_peek() == 46 {
+            t_pos += 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// Ancestor tables of segs must be creatable or already
+// plain tables. Prefixes deeper than dotted_from are
+// being defined by this dotted key / inline pair, so an
+// explicit, inline, or dotted table there is a duplicate
+// definition; at or above dotted_from is the enclosing
+// table and is fine.
+fn t_ancestors(segs: [string], dotted_from: int) -> bool {
+    let mut depth = 1
+    while depth < len(segs) {
+        let enc = enc_segs(segs, depth)
+        let at = entry_at(enc)
+        if at >= 0 {
+            if e_kind[at] != "table" {
+                return t_err("duplicate key " +
+                    py_repr(segs[depth - 1]))
+            }
+            let blocked = map_has(f_inline, enc) ||
+                map_has(f_explicit, enc)
+            if depth > dotted_from && blocked {
+                return t_err("duplicate key " +
+                    py_repr(segs[depth - 1]))
+            }
+        } else {
+            let mut prefix = [""]
+            clear(prefix)
+            let mut i = 0
+            while i < depth {
+                push(prefix, segs[i])
+                i += 1
+            }
+            create_entry(prefix, "table", "")
+            if depth > dotted_from {
+                map_set(f_dotted, enc, 1)
+            }
+        }
+        depth += 1
+    }
+    return true
+}
+
+fn t_value(segs: [string], nest: int) -> bool {
+    if nest > 256 {
+        return t_err("value nesting too deep")
+    }
+    t_skip_ws()
+    let c = t_peek()
+    if c == 34 || c == 39 {
+        if !t_string() {
+            return false
+        }
+        create_entry(segs, "string", s_val)
+        return true
+    }
+    if c == 91 {
+        create_entry(segs, "array", "")
+        t_pos += 1
+        let mut idx = 0
+        while true {
+            t_skip_blank()
+            if t_peek() == 93 {
+                t_pos += 1
+                return true
+            }
+            let mut child = copy(segs)
+            push(child, chr(2) + str(idx))
+            idx += 1
+            if !t_value(child, nest + 1) {
+                return false
+            }
+            t_skip_blank()
+            if t_peek() == 44 {
+                t_pos += 1
+            } else if t_peek() == 93 {
+                t_pos += 1
+                return true
+            } else {
+                return t_err("expected , or ] in array")
+            }
+        }
+    }
+    if c == 123 {
+        create_entry(segs, "table", "")
+        map_set(f_inline, enc_full(segs), 1)
+        t_pos += 1
+        t_skip_ws()
+        if t_peek() == 125 {
+            t_pos += 1
+            return true
+        }
+        while true {
+            if !t_keypath() {
+                return false
+            }
+            let keys = copy(k_segs)
+            t_skip_ws()
+            if t_peek() != 61 {
+                return t_err("expected = in inline table")
+            }
+            t_pos += 1
+            let mut full = copy(segs)
+            let mut i = 0
+            while i < len(keys) {
+                push(full, keys[i])
+                i += 1
+            }
+            if entry_at(enc_full(full)) >= 0 {
+                return t_err("duplicate key " +
+                    py_repr(keys[len(keys) - 1]))
+            }
+            if !t_ancestors(full, len(segs)) {
+                return false
+            }
+            if !t_value(full, nest + 1) {
+                return false
+            }
+            t_skip_ws()
+            if t_peek() == 44 {
+                t_pos += 1
+                t_skip_ws()
+                if t_peek() == 125 {
+                    return t_err("trailing comma in " +
+                        "inline table")
+                }
+            } else if t_peek() == 125 {
+                t_pos += 1
+                return true
+            } else {
+                return t_err("expected , or } in " +
+                    "inline table")
+            }
+        }
+    }
+    // Bare scalar: bool, number, or datetime. Only its
+    // non-stringness matters to validation.
+    let start = t_pos
+    while t_pos < len(t_src) {
+        let b = byte_at(t_src, t_pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 ||
+            b == 44 || b == 93 || b == 125 || b == 35 {
+            break
+        }
+        t_pos += 1
+    }
+    if t_pos == start {
+        return t_err("expected a value at byte " + str(t_pos))
+    }
+    let token = slice(t_src, start, t_pos)
+    if token == "true" || token == "false" {
+        let mut shown = "True"
+        if token == "false" {
+            shown = "False"
+        }
+        create_entry(segs, "bool", shown)
+        return true
+    }
+    let first = byte_at(token, 0)
+    let scalar_start = is_digit_b(first) || first == 43 ||
+        first == 45 || starts_with(token, "inf") ||
+        starts_with(token, "nan")
+    if !scalar_start {
+        return t_err("invalid value " + py_repr(token))
+    }
+    let mut i = 0
+    while i < len(token) {
+        let b = byte_at(token, i)
+        if !is_digit_b(b) && !is_lower_b(b) &&
+            !(b >= 65 && b <= 90) && b != 95 && b != 43 &&
+            b != 45 && b != 46 && b != 58 {
+            return t_err("invalid value " + py_repr(token))
+        }
+        i += 1
+    }
+    create_entry(segs, "scalar", token)
+    return true
+}
+
+// A [table] header; segs is the table being defined.
+fn t_header(segs: [string]) -> bool {
+    let mut depth = 1
+    while depth < len(segs) {
+        let enc = enc_segs(segs, depth)
+        let at = entry_at(enc)
+        if at >= 0 {
+            if e_kind[at] != "table" ||
+                map_has(f_inline, enc) ||
+                map_has(f_dotted, enc) {
+                return t_err("duplicate key " +
+                    py_repr(segs[depth - 1]))
+            }
+        } else {
+            let mut prefix = [""]
+            clear(prefix)
+            let mut i = 0
+            while i < depth {
+                push(prefix, segs[i])
+                i += 1
+            }
+            create_entry(prefix, "table", "")
+        }
+        depth += 1
+    }
+    let enc = enc_full(segs)
+    let at = entry_at(enc)
+    if at >= 0 {
+        if e_kind[at] != "table" || map_has(f_explicit, enc) ||
+            map_has(f_inline, enc) || map_has(f_dotted, enc) {
+            return t_err("duplicate key " +
+                py_repr(segs[len(segs) - 1]))
+        }
+    } else {
+        create_entry(segs, "table", "")
+    }
+    map_set(f_explicit, enc, 1)
+    return true
+}
+
+fn t_parse(src: string, label: string) -> bool {
+    t_src = src
+    t_pos = 0
+    t_label = label
+    clear(e_path)
+    clear(e_kind)
+    clear(e_val)
+    clear(e_last)
+    clear(e_parent)
+    clear(e_depth)
+    e_index = map_new()
+    f_explicit = map_new()
+    f_inline = map_new()
+    f_dotted = map_new()
+    let mut current = [""]
+    clear(current)
+    while true {
+        t_skip_blank()
+        if t_pos >= len(t_src) {
+            return true
+        }
+        if t_peek() == 91 {
+            if t_pos + 1 < len(t_src) &&
+                byte_at(t_src, t_pos + 1) == 91 {
+                return t_err("array of tables is not " +
+                    "supported in a manifest")
+            }
+            t_pos += 1
+            if !t_keypath() {
+                return false
+            }
+            current = copy(k_segs)
+            t_skip_ws()
+            if t_peek() != 93 {
+                return t_err("expected ] after table name")
+            }
+            t_pos += 1
+            if !t_header(current) {
+                return false
+            }
+            if !t_end_of_line() {
+                return false
+            }
+        } else {
+            if !t_keypath() {
+                return false
+            }
+            let keys = copy(k_segs)
+            t_skip_ws()
+            if t_peek() != 61 {
+                return t_err("expected = after key")
+            }
+            t_pos += 1
+            let mut full = copy(current)
+            let mut i = 0
+            while i < len(keys) {
+                push(full, keys[i])
+                i += 1
+            }
+            if entry_at(enc_full(full)) >= 0 {
+                return t_err("duplicate key " +
+                    py_repr(keys[len(keys) - 1]))
+            }
+            if !t_ancestors(full, len(current)) {
+                return false
+            }
+            if !t_value(full, 0) {
+                return false
+            }
+            if !t_end_of_line() {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+// Keys directly under a parent path, in first-appearance
+// order (the order Python's dicts would iterate).
+fn child_keys(parent: [string]) -> [string] {
+    let penc = enc_full(parent)
+    let mut out = [""]
+    clear(out)
+    let mut i = 0
+    while i < len(e_path) {
+        if e_depth[i] == len(parent) + 1 &&
+            e_parent[i] == penc {
+            push(out, e_last[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+fn lookup(segs: [string]) -> int {
+    return entry_at(enc_full(segs))
+}
+
+// How a manifest value reads in a Python %r slot.
+fn shown_value(at: int) -> string {
+    if at < 0 {
+        return "None"
+    }
+    if e_kind[at] == "string" {
+        return py_repr(e_val[at])
+    }
+    if e_kind[at] == "array" {
+        return "[...]"
+    }
+    if e_kind[at] == "table" {
+        return "{...}"
+    }
+    return e_val[at]
+}
+
+// ---- manifest validation (load_manifest) ----
+
+let mut mf_name = ""
+let mut mf_version = ""
+let mut mf_entry = ""
+let mut mf_dep_names = [""]
+let mut mf_dep_sources = [""]
+
+fn validate_git_url(where: string, at: int) -> bool {
+    if at < 0 || e_kind[at] != "string" || e_val[at] == "" {
+        return set_err("error: " + where +
+            ": git must be a string URL", 1)
+    }
+    let url = e_val[at]
+    let mut bad = starts_with(url, "-")
+    let mut i = 0
+    while i < len(url) {
+        let c = byte_at(url, i)
+        if c < 32 || c == 127 || c == 32 {
+            bad = true
+        }
+        i += 1
+    }
+    if bad {
+        return set_err("error: " + where +
+            ": invalid git URL", 1)
+    }
+    let scheme_end = index_of(url, "://")
+    let mut head = url
+    if scheme_end >= 0 {
+        head = slice(url, 0, scheme_end)
+    }
+    if contains(head, "::") {
+        return set_err("error: " + where +
+            ": git transport not allowed", 1)
+    }
+    if scheme_end >= 0 {
+        let scheme = slice(url, 0, scheme_end)
+        if scheme != "https" && scheme != "ssh" &&
+            scheme != "git" && scheme != "file" {
+            return set_err("error: " + where +
+                ": git scheme " + py_repr(scheme) +
+                " not allowed", 1)
+        }
+        let rest = slice(url, scheme_end + 3, len(url))
+        let slash = index_of(rest, "/")
+        let mut authority = rest
+        if slash >= 0 {
+            authority = slice(rest, 0, slash)
+        }
+        if (scheme == "https" || scheme == "git") &&
+            contains(authority, "@") {
+            return set_err("error: " + where +
+                ": credentials in git URL not allowed", 1)
+        }
+        if scheme == "ssh" && contains(authority, "@") {
+            let user = slice(authority, 0,
+                index_of(authority, "@"))
+            if contains(user, ":") {
+                return set_err("error: " + where +
+                    ": credentials in git URL not allowed", 1)
+            }
+        }
+        if starts_with(authority, "-") {
+            return set_err("error: " + where +
+                ": invalid git host", 1)
+        }
+        return true
+    }
+    // user@host:path
+    let at_sign = index_of(url, "@")
+    let colon = index_of(url, ":")
+    let mut ok = at_sign > 0 && colon > at_sign + 1 &&
+        colon + 1 < len(url)
+    if ok {
+        let mut j = 0
+        while j < colon {
+            let c = byte_at(url, j)
+            if j != at_sign && !is_lower_b(c) &&
+                !(c >= 65 && c <= 90) && !is_digit_b(c) &&
+                c != 46 && c != 95 && c != 45 {
+                ok = false
+            }
+            j += 1
+        }
+    }
+    if !ok {
+        return set_err("error: " + where +
+            ": git URL must be https://, ssh://, git://, " +
+            "file://, or user@host:path", 1)
+    }
+    return true
+}
+
+// Validate one dependency spec; on success append its
+// name and lock source string to the mf_dep_* lists.
+fn validate_dep(path: string, name: string) -> bool {
+    let where = path + ": dependencies." + name
+    if !valid_name(name) || reserved_name(name) {
+        return set_err("error: " + where +
+            ": invalid dependency name", 1)
+    }
+    let spec_at = lookup(["dependencies", name])
+    if spec_at < 0 || e_kind[spec_at] != "table" {
+        return set_err("error: " + where +
+            ": dependency must be a table like " +
+            "{ path = \"../" + name + "\" } or " +
+            "{ git = \"...\", tag = \"v1\" }", 1)
+    }
+    let keys = child_keys(["dependencies", name])
+    let mut i = 0
+    while i < len(keys) {
+        let key = keys[i]
+        if key != "path" && key != "git" && key != "rev" &&
+            key != "tag" && key != "branch" {
+            return set_err("error: " + where +
+                ": unknown key " + py_repr(key), 1)
+        }
+        i += 1
+    }
+    let path_at = lookup(["dependencies", name, "path"])
+    let git_at = lookup(["dependencies", name, "git"])
+    let has_path = path_at >= 0
+    let has_git = git_at >= 0
+    if has_path == has_git {
+        return set_err("error: " + where +
+            ": exactly one of path/git required", 1)
+    }
+    let mut selectors = [""]
+    clear(selectors)
+    let sel_names = ["rev", "tag", "branch"]
+    i = 0
+    while i < 3 {
+        if lookup(["dependencies", name, sel_names[i]]) >= 0 {
+            push(selectors, sel_names[i])
+        }
+        i += 1
+    }
+    if has_path {
+        if len(selectors) > 0 {
+            return set_err("error: " + where +
+                ": rev/tag/branch only apply to git deps", 1)
+        }
+        if e_kind[path_at] != "string" ||
+            e_val[path_at] == "" ||
+            starts_with(e_val[path_at], "/") {
+            return set_err("error: " + where +
+                ": path must be a relative path", 1)
+        }
+        push(mf_dep_names, name)
+        push(mf_dep_sources, "path+" + e_val[path_at])
+        return true
+    }
+    if len(selectors) != 1 {
+        return set_err("error: " + where +
+            ": exactly one of rev/tag/branch required", 1)
+    }
+    if !validate_git_url(where, git_at) {
+        return false
+    }
+    let sel = selectors[0]
+    let sel_at = lookup(["dependencies", name, sel])
+    if e_kind[sel_at] != "string" || e_val[sel_at] == "" {
+        return set_err("error: " + where + ": " + sel +
+            " must be a string", 1)
+    }
+    let val = e_val[sel_at]
+    if sel == "rev" {
+        let mut ok = len(val) >= 7 && len(val) <= 64
+        let mut j = 0
+        while j < len(val) {
+            if !is_hex_lower(byte_at(val, j)) {
+                ok = false
+            }
+            j += 1
+        }
+        if !ok {
+            return set_err("error: " + where +
+                ": rev must be 7-64 lowercase hex", 1)
+        }
+    } else {
+        let mut ok = len(val) > 0
+        if ok {
+            let c = byte_at(val, 0)
+            if !is_lower_b(c) && !(c >= 65 && c <= 90) &&
+                !is_digit_b(c) {
+                ok = false
+            }
+        }
+        let mut j = 0
+        while j < len(val) {
+            let c = byte_at(val, j)
+            if !is_lower_b(c) && !(c >= 65 && c <= 90) &&
+                !is_digit_b(c) && c != 46 && c != 95 &&
+                c != 45 && c != 47 {
+                ok = false
+            }
+            j += 1
+        }
+        if contains(val, "..") || ends_with(val, ".lock") ||
+            ends_with(val, "/") {
+            ok = false
+        }
+        if !ok {
+            return set_err("error: " + where +
+                ": invalid " + sel + " name " +
+                py_repr(val), 1)
+        }
+    }
+    push(mf_dep_names, name)
+    push(mf_dep_sources,
+        "git+" + e_val[git_at] + "#" + sel + "=" + val)
+    return true
+}
+
+// Load and validate <root>/ache.toml into mf_*. Root is
+// "." for the package itself, ".ache-deps/<name>" for a
+// vendored dependency, matching the Python path joins.
+fn load_manifest(root: string) -> bool {
+    let path = root + "/ache.toml"
+    if is_symlink(path) {
+        return set_err("error: " + path +
+            " is a symlink; refusing", 1)
+    }
+    if !is_file(path) {
+        return set_err("error: no ache.toml in " + root, 2)
+    }
+    if file_size(path) > 1048576 {
+        return set_err("error: " + path +
+            ": manifest too large", 1)
+    }
+    let data = read_bytes(path)
+    if has_bom(data) || has_nul(data) || !valid_utf8(data) {
+        return t_err_at(path, "not valid UTF-8 TOML")
+    }
+    if !t_parse(from_bytes(data), path) {
+        return false
+    }
+    let mut no_parent = [""]
+    clear(no_parent)
+    let top = child_keys(no_parent)
+    let mut i = 0
+    while i < len(top) {
+        if top[i] != "package" && top[i] != "dependencies" {
+            return set_err("error: " + path +
+                ": unknown key " + py_repr(top[i]), 1)
+        }
+        i += 1
+    }
+    let pkg_at = lookup(["package"])
+    if pkg_at < 0 || e_kind[pkg_at] != "table" {
+        return set_err("error: " + path +
+            ": missing [package] table", 1)
+    }
+    let pkg_keys = child_keys(["package"])
+    i = 0
+    while i < len(pkg_keys) {
+        let key = pkg_keys[i]
+        if key != "name" && key != "version" &&
+            key != "entry" {
+            return set_err("error: " + path +
+                ": package: unknown key " + py_repr(key), 1)
+        }
+        i += 1
+    }
+    let name_at = lookup(["package", "name"])
+    let version_at = lookup(["package", "version"])
+    let entry_at = lookup(["package", "entry"])
+    if name_at < 0 || e_kind[name_at] != "string" ||
+        !valid_name(e_val[name_at]) ||
+        reserved_name(e_val[name_at]) {
+        return set_err("error: " + path +
+            ": package.name: invalid package name " +
+            shown_value(name_at), 1)
+    }
+    if version_at < 0 || e_kind[version_at] != "string" ||
+        !valid_version(e_val[version_at]) {
+        return set_err("error: " + path +
+            ": package.version: invalid version " +
+            shown_value(version_at), 1)
+    }
+    if entry_at >= 0 && e_kind[entry_at] != "string" {
+        return set_err("error: " + path +
+            ": package.entry: must be a string", 1)
+    }
+    let deps_at = lookup(["dependencies"])
+    if deps_at >= 0 && e_kind[deps_at] != "table" {
+        return set_err("error: " + path +
+            ": dependencies must be a table", 1)
+    }
+    mf_name = e_val[name_at]
+    mf_version = e_val[version_at]
+    mf_entry = ""
+    if entry_at >= 0 {
+        mf_entry = e_val[entry_at]
+    }
+    clear(mf_dep_names)
+    clear(mf_dep_sources)
+    if deps_at >= 0 {
+        let dep_names = child_keys(["dependencies"])
+        i = 0
+        while i < len(dep_names) {
+            if !validate_dep(path, dep_names[i]) {
+                return false
+            }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn t_err_at(path: string, detail: string) -> bool {
+    return set_err("error: " + path + ": " + detail, 1)
+}
+
+// ---- strict JSON parsing ----
+// A small arena parser: node 0 is a null sentinel, real
+// nodes from 1. Duplicate object keys are rejected at
+// any depth with Python's exact detail, so a lockfile or
+// marker carrying two values for one key can never mean
+// one thing here and another to a first- or last-wins
+// reader.
+
+let mut j_src = ""
+let mut j_pos = 0
+let mut j_kind = [0]
+let mut j_text = [""]
+let mut j_key = [""]
+let mut j_first = [-1]
+let mut j_next = [-1]
+let mut j_err = ""
+
+fn j_fail(detail: string) -> int {
+    j_err = detail
+    return -1
+}
+
+fn j_node(kind: int, text: string) -> int {
+    push(j_kind, kind)
+    push(j_text, text)
+    push(j_key, "")
+    push(j_first, -1)
+    push(j_next, -1)
+    return len(j_kind) - 1
+}
+
+fn j_peek() -> int {
+    if j_pos >= len(j_src) {
+        return -1
+    }
+    return byte_at(j_src, j_pos)
+}
+
+fn j_skip_ws() {
+    while j_pos < len(j_src) {
+        let c = byte_at(j_src, j_pos)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            j_pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+fn j_hex4() -> int {
+    let mut cp = 0
+    let mut i = 0
+    while i < 4 {
+        if j_pos >= len(j_src) {
+            return -1
+        }
+        let v = hex_val(byte_at(j_src, j_pos))
+        if v < 0 {
+            return -1
+        }
+        cp = cp * 16 + v
+        j_pos += 1
+        i += 1
+    }
+    return cp
+}
+
+// String at the cursor (opening quote not yet eaten)
+// into s_val. U+0000 is rejected: see the header note.
+fn j_string() -> bool {
+    j_pos += 1
+    let mut bytes = [0]
+    clear(bytes)
+    while j_pos < len(j_src) {
+        let c = byte_at(j_src, j_pos)
+        if c == 34 {
+            j_pos += 1
+            s_val = from_bytes(bytes)
+            return true
+        }
+        if c < 32 {
+            j_err = "control character in string"
+            return false
+        }
+        if c != 92 {
+            push(bytes, c)
+            j_pos += 1
+        } else {
+            j_pos += 1
+            if j_pos >= len(j_src) {
+                j_err = "unterminated string"
+                return false
+            }
+            let e = byte_at(j_src, j_pos)
+            j_pos += 1
+            if e == 34 {
+                push(bytes, 34)
+            } else if e == 92 {
+                push(bytes, 92)
+            } else if e == 47 {
+                push(bytes, 47)
+            } else if e == 98 {
+                push(bytes, 8)
+            } else if e == 102 {
+                push(bytes, 12)
+            } else if e == 110 {
+                push(bytes, 10)
+            } else if e == 114 {
+                push(bytes, 13)
+            } else if e == 116 {
+                push(bytes, 9)
+            } else if e == 117 {
+                let mut cp = j_hex4()
+                if cp < 0 {
+                    j_err = "invalid unicode escape"
+                    return false
+                }
+                if cp >= 55296 && cp <= 56319 {
+                    // High surrogate: a low one must follow.
+                    if j_pos + 1 >= len(j_src) ||
+                        byte_at(j_src, j_pos) != 92 ||
+                        byte_at(j_src, j_pos + 1) != 117 {
+                        j_err = "lone surrogate escape"
+                        return false
+                    }
+                    j_pos += 2
+                    let low = j_hex4()
+                    if low < 56320 || low > 57343 {
+                        j_err = "lone surrogate escape"
+                        return false
+                    }
+                    cp = 65536 + (cp - 55296) * 1024 +
+                        (low - 56320)
+                } else if cp >= 56320 && cp <= 57343 {
+                    j_err = "lone surrogate escape"
+                    return false
+                }
+                if cp == 0 {
+                    j_err = "NUL in string"
+                    return false
+                }
+                bytes = copy(push_utf8(bytes, cp))
+            } else {
+                j_err = "invalid escape sequence"
+                return false
+            }
+        }
+    }
+    j_err = "unterminated string"
+    return false
+}
+
+fn j_word(word: string) -> bool {
+    if j_pos + len(word) > len(j_src) {
+        return false
+    }
+    return slice(j_src, j_pos, j_pos + len(word)) == word
+}
+
+fn j_value(depth: int) -> int {
+    if depth > 512 {
+        return j_fail("nesting too deep")
+    }
+    j_skip_ws()
+    let c = j_peek()
+    if c == 123 {
+        let node = j_node(6, "")
+        j_pos += 1
+        j_skip_ws()
+        let mut last = -1
+        if j_peek() == 125 {
+            j_pos += 1
+            return node
+        }
+        while true {
+            j_skip_ws()
+            if j_peek() != 34 {
+                return j_fail("expected object key")
+            }
+            if !j_string() {
+                return -1
+            }
+            let key = s_val
+            let mut sib = j_first[node]
+            while sib >= 0 {
+                if j_key[sib] == key {
+                    return j_fail("duplicate key " +
+                        py_repr(key))
+                }
+                sib = j_next[sib]
+            }
+            j_skip_ws()
+            if j_peek() != 58 {
+                return j_fail("expected : in object")
+            }
+            j_pos += 1
+            let child = j_value(depth + 1)
+            if child < 0 {
+                return -1
+            }
+            j_key[child] = key
+            if last < 0 {
+                j_first[node] = child
+            } else {
+                j_next[last] = child
+            }
+            last = child
+            j_skip_ws()
+            if j_peek() == 44 {
+                j_pos += 1
+            } else if j_peek() == 125 {
+                j_pos += 1
+                return node
+            } else {
+                return j_fail("expected , or } in object")
+            }
+        }
+    }
+    if c == 91 {
+        let node = j_node(5, "")
+        j_pos += 1
+        j_skip_ws()
+        let mut last = -1
+        if j_peek() == 93 {
+            j_pos += 1
+            return node
+        }
+        while true {
+            let child = j_value(depth + 1)
+            if child < 0 {
+                return -1
+            }
+            if last < 0 {
+                j_first[node] = child
+            } else {
+                j_next[last] = child
+            }
+            last = child
+            j_skip_ws()
+            if j_peek() == 44 {
+                j_pos += 1
+            } else if j_peek() == 93 {
+                j_pos += 1
+                return node
+            } else {
+                return j_fail("expected , or ] in array")
+            }
+        }
+    }
+    if c == 34 {
+        if !j_string() {
+            return -1
+        }
+        return j_node(4, s_val)
+    }
+    if j_word("true") {
+        j_pos += 4
+        return j_node(1, "true")
+    }
+    if j_word("false") {
+        j_pos += 5
+        return j_node(1, "false")
+    }
+    if j_word("null") {
+        j_pos += 4
+        return j_node(0, "")
+    }
+    // Number: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+    let start = j_pos
+    if c == 45 {
+        j_pos += 1
+    }
+    if j_peek() == 48 {
+        j_pos += 1
+    } else if j_peek() >= 49 && j_peek() <= 57 {
+        while is_digit_b(j_peek()) {
+            j_pos += 1
+        }
+    } else {
+        return j_fail("expected a value at byte " +
+            str(j_pos))
+    }
+    let mut is_float = false
+    if j_peek() == 46 {
+        is_float = true
+        j_pos += 1
+        if !is_digit_b(j_peek()) {
+            return j_fail("invalid number")
+        }
+        while is_digit_b(j_peek()) {
+            j_pos += 1
+        }
+    }
+    if j_peek() == 101 || j_peek() == 69 {
+        is_float = true
+        j_pos += 1
+        if j_peek() == 43 || j_peek() == 45 {
+            j_pos += 1
+        }
+        if !is_digit_b(j_peek()) {
+            return j_fail("invalid number")
+        }
+        while is_digit_b(j_peek()) {
+            j_pos += 1
+        }
+    }
+    let token = slice(j_src, start, j_pos)
+    if is_float {
+        return j_node(3, token)
+    }
+    return j_node(2, token)
+}
+
+// Parse a whole JSON document; root node or -1 with
+// j_err set. Input must be UTF-8 without a BOM.
+fn j_parse(data: [int]) -> int {
+    clear(j_kind)
+    clear(j_text)
+    clear(j_key)
+    clear(j_first)
+    clear(j_next)
+    push(j_kind, 0)
+    push(j_text, "")
+    push(j_key, "")
+    push(j_first, -1)
+    push(j_next, -1)
+    j_err = ""
+    if has_bom(data) || !valid_utf8(data) {
+        j_err = "not valid UTF-8 JSON"
+        return -1
+    }
+    // Raw NUL bytes are invalid JSON outside strings and
+    // control characters inside them; either way corrupt.
+    // (Escaped NUL is caught in j_string.)
+    if has_nul(data) {
+        j_err = "NUL byte in JSON"
+        return -1
+    }
+    j_src = from_bytes(data)
+    j_pos = 0
+    let root = j_value(0)
+    if root < 0 {
+        return -1
+    }
+    j_skip_ws()
+    if j_pos != len(j_src) {
+        j_err = "trailing data after JSON value"
+        return -1
+    }
+    return root
+}
+
+fn j_member(node: int, key: string) -> int {
+    if node < 0 || j_kind[node] != 6 {
+        return -1
+    }
+    let mut child = j_first[node]
+    while child >= 0 {
+        if j_key[child] == key {
+            return child
+        }
+        child = j_next[child]
+    }
+    return -1
+}
+
+fn j_children(node: int) -> [int] {
+    let mut out = [0]
+    clear(out)
+    let mut child = j_first[node]
+    while child >= 0 {
+        push(out, child)
+        child = j_next[child]
+    }
+    return out
+}
+
+// A JSON value in a Python %r slot, for the malformed
+// lock entry message.
+fn j_shown(node: int) -> string {
+    if node < 0 || j_kind[node] == 0 {
+        return "None"
+    }
+    if j_kind[node] == 4 {
+        return py_repr(j_text[node])
+    }
+    if j_kind[node] == 1 {
+        if j_text[node] == "true" {
+            return "True"
+        }
+        return "False"
+    }
+    if j_kind[node] == 5 {
+        return "[...]"
+    }
+    if j_kind[node] == 6 {
+        return "{...}"
+    }
+    return j_text[node]
+}
+
+// ---- lockfile (read_lock) ----
+
+let mut lk_present = false
+let mut lk_root_name = ""
+let mut lk_root_version = ""
+let mut lk_names = [""]
+let mut lk_versions = [""]
+let mut lk_sources = [""]
+let mut lk_commits = [""]
+let mut lk_has_commit = [0]
+let mut lk_checksums = [""]
+let mut lk_deps = [""]
+
+fn lock_index(name: string) -> int {
+    let mut i = 0
+    while i < len(lk_names) {
+        if lk_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Dependencies of lock entry i, in lock order. Names are
+// validated package names, so comma-joining is lossless.
+fn lock_deps(i: int) -> [string] {
+    let mut out = [""]
+    clear(out)
+    if lk_deps[i] == "" {
+        return out
+    }
+    return split(lk_deps[i], ",")
+}
+
+// Read ache.lock in the current directory. lk_present
+// false means no lockfile; anything malformed is an
+// error, in the Python reader's check order.
+fn read_lock() -> bool {
+    lk_present = false
+    clear(lk_names)
+    clear(lk_versions)
+    clear(lk_sources)
+    clear(lk_commits)
+    clear(lk_has_commit)
+    clear(lk_checksums)
+    clear(lk_deps)
+    if is_symlink("ache.lock") {
+        return set_err("error: ache.lock is a symlink; " +
+            "refusing", 1)
+    }
+    if !is_file("ache.lock") {
+        return true
+    }
+    let root = j_parse(read_bytes("ache.lock"))
+    if root < 0 {
+        return set_err("error: ache.lock: corrupt: " +
+            j_err, 1)
+    }
+    let version_node = j_member(root, "lock_version")
+    let packages_node = j_member(root, "packages")
+    // Python compares == 1, so 1.0 and true also pass.
+    let mut version_ok = false
+    if version_node >= 0 {
+        if j_kind[version_node] == 2 &&
+            j_text[version_node] == "1" {
+            version_ok = true
+        } else if j_kind[version_node] == 3 &&
+            parse_float_or(j_text[version_node], -1.0) ==
+            1.0 {
+            version_ok = true
+        } else if j_kind[version_node] == 1 &&
+            j_text[version_node] == "true" {
+            version_ok = true
+        }
+    }
+    if j_kind[root] != 6 || !version_ok ||
+        packages_node < 0 || j_kind[packages_node] != 5 {
+        return set_err("error: ache.lock: unsupported or " +
+            "corrupt lockfile", 1)
+    }
+    let packages = j_children(packages_node)
+    if len(packages) > 512 {
+        return set_err("error: ache.lock: too many " +
+            "packages (cap 512)", 1)
+    }
+    let mut i = 0
+    while i < len(packages) {
+        if j_kind[packages[i]] != 6 {
+            return set_err("error: ache.lock: duplicate " +
+                "or malformed packages", 1)
+        }
+        i += 1
+    }
+    i = 0
+    while i < len(packages) {
+        let name_node = j_member(packages[i], "name")
+        if name_node >= 0 && j_kind[name_node] == 4 {
+            let mut j = 0
+            while j < i {
+                let other = j_member(packages[j], "name")
+                if other >= 0 && j_kind[other] == 4 &&
+                    j_text[other] == j_text[name_node] {
+                    return set_err("error: ache.lock: " +
+                        "duplicate or malformed packages", 1)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    let root_node = j_member(root, "root")
+    let root_name = j_member(root_node, "name")
+    let root_version = j_member(root_node, "version")
+    if root_node < 0 || j_kind[root_node] != 6 ||
+        root_name < 0 || j_kind[root_name] != 4 ||
+        !valid_name(j_text[root_name]) ||
+        root_version < 0 || j_kind[root_version] != 4 ||
+        !valid_version(j_text[root_version]) {
+        return set_err("error: ache.lock: malformed root " +
+            "entry", 1)
+    }
+    lk_root_name = j_text[root_name]
+    lk_root_version = j_text[root_version]
+    i = 0
+    while i < len(packages) {
+        let p = packages[i]
+        let name_node = j_member(p, "name")
+        let version_node2 = j_member(p, "version")
+        let source_node = j_member(p, "source")
+        let checksum_node = j_member(p, "checksum")
+        let deps_node = j_member(p, "dependencies")
+        let commit_node = j_member(p, "commit")
+        let mut malformed = false
+        if name_node < 0 || j_kind[name_node] != 4 ||
+            !valid_name(j_text[name_node]) {
+            malformed = true
+        }
+        if version_node2 < 0 || j_kind[version_node2] != 4 ||
+            !valid_version(j_text[version_node2]) {
+            malformed = true
+        }
+        if source_node < 0 || j_kind[source_node] != 4 {
+            malformed = true
+        }
+        if checksum_node < 0 || j_kind[checksum_node] != 4 ||
+            !valid_checksum(j_text[checksum_node]) {
+            malformed = true
+        }
+        let mut deps = [""]
+        clear(deps)
+        if deps_node < 0 || j_kind[deps_node] != 5 {
+            malformed = true
+        } else {
+            let dep_nodes = j_children(deps_node)
+            let mut j = 0
+            while j < len(dep_nodes) {
+                let d = dep_nodes[j]
+                if j_kind[d] != 4 ||
+                    !valid_name(j_text[d]) {
+                    malformed = true
+                } else {
+                    let mut k = 0
+                    while k < len(deps) {
+                        if deps[k] == j_text[d] {
+                            malformed = true
+                        }
+                        k += 1
+                    }
+                    push(deps, j_text[d])
+                }
+                j += 1
+            }
+        }
+        if malformed {
+            return set_err("error: ache.lock: malformed " +
+                "entry for " + j_shown(name_node), 1)
+        }
+        let name = j_text[name_node]
+        let source = j_text[source_node]
+        let mut commit = ""
+        let mut has_commit = 0
+        if commit_node >= 0 && j_kind[commit_node] != 0 {
+            has_commit = 1
+            if j_kind[commit_node] == 4 {
+                commit = j_text[commit_node]
+            }
+        }
+        if starts_with(source, "git+") {
+            if has_commit == 0 || !valid_commit(commit) {
+                return set_err("error: ache.lock: " + name +
+                    ": git entry must pin a full commit", 1)
+            }
+        } else if starts_with(source, "path+") {
+            if has_commit != 0 {
+                return set_err("error: ache.lock: " + name +
+                    ": path entry must not pin a commit", 1)
+            }
+        } else {
+            return set_err("error: ache.lock: " + name +
+                ": unknown source " + py_repr(source), 1)
+        }
+        push(lk_names, name)
+        push(lk_versions, j_text[version_node2])
+        push(lk_sources, source)
+        push(lk_commits, commit)
+        push(lk_has_commit, has_commit)
+        push(lk_checksums, j_text[checksum_node])
+        push(lk_deps, join(deps, ","))
+        i += 1
+    }
+    lk_present = true
+    return true
+}
+
+// ---- vendored payload (source_files, entry, hash) ----
+
+let mut sf_files = [""]
+
+// Recursive payload walk: ache.toml plus **/*.ache,
+// skipping dot directories and top-level tests/examples.
+// Symlinks in the payload are an error, as in Python:
+// a vendored tree is copies, never links.
+fn walk_payload(root: string, rel_dir: string) -> bool {
+    let mut dir_path = root
+    if rel_dir != "" {
+        dir_path = root + "/" + rel_dir
+    }
+    let names = list_dir(dir_path)
+    let mut i = 0
+    while i < len(names) {
+        let name = names[i]
+        let mut rel = name
+        if rel_dir != "" {
+            rel = rel_dir + "/" + name
+        }
+        let full = root + "/" + rel
+        if is_dir(full) && !is_symlink(full) {
+            let skip = starts_with(name, ".") ||
+                (rel_dir == "" &&
+                (name == "tests" || name == "examples"))
+            if !skip {
+                if !walk_payload(root, rel) {
+                    return false
+                }
+            }
+        } else if is_symlink(full) &&
+            (is_dir(full) || ends_with(name, ".ache") ||
+            rel == "ache.toml") {
+            // A symlinked directory that Python's walk
+            // would descend into (not dot/tests/examples),
+            // or a symlinked payload file.
+            let dir_skip = starts_with(name, ".") ||
+                (rel_dir == "" &&
+                (name == "tests" || name == "examples"))
+            if ends_with(name, ".ache") ||
+                rel == "ache.toml" || !dir_skip {
+                return set_err("error: " + full +
+                    ": symlinks not allowed in packages", 1)
+            }
+        } else if rel == "ache.toml" ||
+            ends_with(name, ".ache") {
+            if !is_file(full) {
+                return set_err("error: " + full +
+                    ": symlinks not allowed in packages", 1)
+            }
+            push(sf_files, rel)
+        }
+        i += 1
+    }
+    return true
+}
+
+fn source_files(root: string) -> bool {
+    clear(sf_files)
+    if !walk_payload(root, "") {
+        return false
+    }
+    sort_strings(sf_files)
+    let mut i = 0
+    let mut found = false
+    while i < len(sf_files) {
+        if sf_files[i] == "ache.toml" {
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        return set_err("error: " + root +
+            ": no ache.toml", 2)
+    }
+    return true
+}
+
+// Every file under a vendored dep, for the extra-file
+// check. Symlinked directories are not descended (the
+// Python os.walk default), so their contents cannot
+// hide here; the payload walk above rejects the link
+// itself when it is in payload position.
+let mut actual_files = [""]
+
+fn walk_actual(root: string, rel_dir: string) {
+    let mut dir_path = root
+    if rel_dir != "" {
+        dir_path = root + "/" + rel_dir
+    }
+    if !is_dir(dir_path) || is_symlink(dir_path) {
+        return
+    }
+    let names = list_dir(dir_path)
+    let mut i = 0
+    while i < len(names) {
+        let name = names[i]
+        let mut rel = name
+        if rel_dir != "" {
+            rel = rel_dir + "/" + name
+        }
+        let full = root + "/" + rel
+        if is_dir(full) && !is_symlink(full) {
+            walk_actual(root, rel)
+        } else if !is_dir(full) {
+            push(actual_files, rel)
+        }
+        i += 1
+    }
+}
+
+// The entry file for a package, or an error. An empty
+// entry string means unset, as in Python. The returned
+// path is spelled as the manifest spelled it, so the
+// payload-membership check sees the same string Python
+// compares.
+let mut entry_rel = ""
+
+fn entry_path(root: string, entry: string,
+    is_root: bool) -> bool {
+    let mut candidates = [""]
+    clear(candidates)
+    if entry != "" {
+        push(candidates, entry)
+    } else if is_root {
+        push(candidates, "src/main.ache")
+        push(candidates, "main.ache")
+    } else {
+        push(candidates, "src/lib.ache")
+        push(candidates, "lib.ache")
+    }
+    let mut i = 0
+    while i < len(candidates) {
+        let rel = candidates[i]
+        if starts_with(rel, "/") ||
+            !ends_with(rel, ".ache") {
+            return set_err("error: " + root + ": entry " +
+                py_repr(rel) +
+                " must be a relative .ache path", 1)
+        }
+        // Lexical escape check plus a symlinked-component
+        // fence (see the header note): any .. that climbs
+        // above the package, or any intermediate symlink,
+        // is an escape.
+        let parts = split(rel, "/")
+        let mut depth = 0
+        let mut prefix = root
+        let mut escaped = false
+        let mut j = 0
+        while j < len(parts) {
+            let part = parts[j]
+            if part == ".." {
+                depth -= 1
+                if depth < 0 {
+                    escaped = true
+                }
+            } else if part != "." && part != "" {
+                depth += 1
+            }
+            if j + 1 < len(parts) && part != ".." &&
+                part != "." && part != "" {
+                prefix = prefix + "/" + part
+                if is_symlink(prefix) {
+                    escaped = true
+                }
+            }
+            j += 1
+        }
+        if escaped {
+            return set_err("error: " + root + ": entry " +
+                py_repr(rel) + " escapes the package", 1)
+        }
+        let full = root + "/" + rel
+        if is_file(full) && !is_symlink(full) {
+            entry_rel = rel
+            return true
+        }
+        i += 1
+    }
+    return set_err("error: " + root +
+        ": entry file not found (tried " +
+        join(candidates, ", ") + ")", 2)
+}
+
+// The lock checksum: SHA-256 over a framed payload --
+// magic, file count, then per file the path and the
+// CRLF-normalized bytes, each length-prefixed u64le.
+// Byte-identical framing to the Python content_hash, so
+// a lock written by fetch verifies here and vice versa.
+let mut hash_val = ""
+
+let mut framed_bytes = [0]
+
+fn push_u64le(value: int) {
+    let mut i = 0
+    while i < 8 {
+        push(framed_bytes, (value >> (i * 8)) & 255)
+        i += 1
+    }
+}
+
+fn content_hash(root: string, files: [string]) -> bool {
+    clear(framed_bytes)
+    let magic = "ache-pkg-v1"
+    let mut i = 0
+    while i < len(magic) {
+        push(framed_bytes, byte_at(magic, i))
+        i += 1
+    }
+    push(framed_bytes, 0)
+    push_u64le(len(files))
+    i = 0
+    while i < len(files) {
+        let rel = files[i]
+        let full = root + "/" + rel
+        let data = read_bytes(full)
+        if has_nul(data) {
+            return set_err("error: " + full +
+                ": NUL byte in package source", 1)
+        }
+        let mut normalized = [0]
+        clear(normalized)
+        let mut j = 0
+        while j < len(data) {
+            if data[j] == 13 {
+                if j + 1 < len(data) && data[j + 1] == 10 {
+                    push(normalized, 10)
+                    j += 2
+                } else {
+                    return set_err("error: " + full +
+                        ": lone CR in package source", 1)
+                }
+            } else {
+                push(normalized, data[j])
+                j += 1
+            }
+        }
+        push_u64le(len(rel))
+        j = 0
+        while j < len(rel) {
+            push(framed_bytes, byte_at(rel, j))
+            j += 1
+        }
+        push_u64le(len(normalized))
+        j = 0
+        while j < len(normalized) {
+            push(framed_bytes, normalized[j])
+            j += 1
+        }
+        i += 1
+    }
+    hash_val = "sha256:" + sha256_hex(framed_bytes)
+    return true
+}
+
+// ---- offline verification (locked_state + verify) ----
+
+let mut problems = [""]
+
+fn add_problem(text: string) {
+    push(problems, text)
+}
+
+fn sorted_copy(names: [string]) -> [string] {
+    let mut out = copy(names)
+    sort_strings(out)
+    return out
+}
+
+fn contains_name(names: [string], name: string) -> bool {
+    let mut i = 0
+    while i < len(names) {
+        if names[i] == name {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// One vendored dependency against its lock entry. Every
+// disagreement is a problem; a hard error inside the dep
+// (bad manifest, escaping entry, symlink payload, NUL
+// source) becomes one problem and stops that dep's
+// remaining checks, exactly where Python's try block
+// would jump to its except.
+fn verify_dep(name: string, at: int) {
+    let dep_root = "./.ache-deps/" + name
+    if !is_dir(dep_root) || is_symlink(dep_root) {
+        add_problem(name + ": missing from .ache-deps/")
+        return
+    }
+    let marker_path = dep_root + "/.ache-vendor.json"
+    if !is_file(marker_path) || is_symlink(marker_path) {
+        add_problem(name + ": no vendor marker")
+        return
+    }
+    if !file_readable(marker_path) {
+        add_problem(name + ": corrupt vendor marker")
+        return
+    }
+    let marker = j_parse(read_bytes(marker_path))
+    if marker < 0 {
+        add_problem(name + ": corrupt vendor marker")
+        return
+    }
+    let field_names = ["name", "source", "commit", "checksum"]
+    let mut i = 0
+    let mut marker_bad = ""
+    while i < 4 && marker_bad == "" {
+        let field = field_names[i]
+        let node = j_member(marker, field)
+        let mut matches = false
+        if field == "commit" {
+            if lk_has_commit[at] == 0 {
+                matches = node < 0 || j_kind[node] == 0
+            } else {
+                matches = node >= 0 && j_kind[node] == 4 &&
+                    j_text[node] == lk_commits[at]
+            }
+        } else {
+            let mut want = lk_checksums[at]
+            if field == "name" {
+                want = name
+            } else if field == "source" {
+                want = lk_sources[at]
+            }
+            matches = node >= 0 && j_kind[node] == 4 &&
+                j_text[node] == want
+        }
+        if !matches {
+            marker_bad = field
+        }
+        i += 1
+    }
+    if marker_bad != "" {
+        add_problem(name + ": vendor marker " + marker_bad +
+            " does not match ache.lock")
+    }
+    if !load_manifest(dep_root) {
+        add_problem(g_err)
+        return
+    }
+    if mf_name != name || mf_version != lk_versions[at] {
+        add_problem(name +
+            ": vendored manifest does not match ache.lock")
+    }
+    let vendored_deps = sorted_copy(mf_dep_names)
+    let locked_deps = sorted_copy(lock_deps(at))
+    if join(vendored_deps, ",") != join(locked_deps, ",") {
+        add_problem(name +
+            ": vendored dependencies do not match " +
+            "ache.lock")
+    }
+    let dep_entry = mf_entry
+    let dep_names = copy(mf_dep_names)
+    let dep_sources = copy(mf_dep_sources)
+    if !entry_path(dep_root, dep_entry, false) {
+        add_problem(g_err)
+        return
+    }
+    let entry = entry_rel
+    if !source_files(dep_root) {
+        add_problem(g_err)
+        return
+    }
+    let files = copy(sf_files)
+    if !contains_name(files, entry) {
+        add_problem(name + ": entry " + py_repr(entry) +
+            " is outside the hashed payload")
+    }
+    // Vendored sources for children must match the lock.
+    let order = sorted_copy(dep_names)
+    i = 0
+    while i < len(order) {
+        let child = order[i]
+        let mut j = 0
+        let mut child_source = ""
+        while j < len(dep_names) {
+            if dep_names[j] == child {
+                child_source = dep_sources[j]
+            }
+            j += 1
+        }
+        let child_at = lock_index(child)
+        if child_at >= 0 &&
+            lk_sources[child_at] != child_source {
+            add_problem(name + ": vendored source for " +
+                child + " does not match ache.lock")
+        }
+        i += 1
+    }
+    // The vendor tree is exactly payload plus marker.
+    clear(actual_files)
+    walk_actual(dep_root, "")
+    let actual = sorted_copy(actual_files)
+    i = 0
+    while i < len(actual) {
+        if actual[i] != ".ache-vendor.json" &&
+            !contains_name(files, actual[i]) {
+            add_problem(name + ": extra file " + actual[i] +
+                " in vendored tree")
+        }
+        i += 1
+    }
+    if !content_hash(dep_root, files) {
+        add_problem(g_err)
+        return
+    }
+    if hash_val != lk_checksums[at] {
+        add_problem(name + ": checksum mismatch (lock " +
+            lk_checksums[at] + ", vendored " + hash_val +
+            ")")
+    }
+}
+
+fn verify() -> int {
+    clear(problems)
+    if !load_manifest(".") {
+        eprint(g_err)
+        return g_code
+    }
+    let root_name = mf_name
+    let root_version = mf_version
+    let root_deps = copy(mf_dep_names)
+    let root_sources = copy(mf_dep_sources)
+    if !read_lock() {
+        eprint(g_err)
+        return g_code
+    }
+    if !lk_present {
+        if len(root_deps) > 0 {
+            eprint("error: no ache.lock; run ache-pkg " +
+                "fetch (build and verify never fetch)")
+            return 2
+        }
+        print("ok: 0 packages verified")
+        return 0
+    }
+    if lk_root_name != root_name ||
+        lk_root_version != root_version {
+        add_problem("ache.lock root " + lk_root_name + " " +
+            lk_root_version +
+            " does not match ache.toml " + root_name + " " +
+            root_version + "; run ache-pkg fetch")
+    }
+    let direct = sorted_copy(root_deps)
+    let mut i = 0
+    while i < len(direct) {
+        let dep_name = direct[i]
+        let mut j = 0
+        let mut source = ""
+        while j < len(root_deps) {
+            if root_deps[j] == dep_name {
+                source = root_sources[j]
+            }
+            j += 1
+        }
+        let at = lock_index(dep_name)
+        if at >= 0 && lk_sources[at] != source {
+            add_problem(dep_name + ": ache.toml source " +
+                source + " does not match ache.lock " +
+                "source " + lk_sources[at] +
+                "; run ache-pkg fetch")
+        }
+        i += 1
+    }
+    // The lock is exactly the reachable closure of the
+    // direct dependencies: nothing missing, nothing extra.
+    let mut reachable = [""]
+    clear(reachable)
+    let mut stack = copy(sorted_copy(root_deps))
+    let mut sp = len(stack)
+    while sp > 0 {
+        sp -= 1
+        let name = stack[sp]
+        if !contains_name(reachable, name) {
+            push(reachable, name)
+            let at = lock_index(name)
+            if at < 0 {
+                add_problem(name +
+                    ": required but missing from ache.lock")
+            } else {
+                let deps = lock_deps(at)
+                let mut j = 0
+                while j < len(deps) {
+                    if sp < len(stack) {
+                        stack[sp] = deps[j]
+                    } else {
+                        push(stack, deps[j])
+                    }
+                    sp += 1
+                    j += 1
+                }
+            }
+        }
+    }
+    let locked_sorted = sorted_copy(lk_names)
+    i = 0
+    while i < len(locked_sorted) {
+        if !contains_name(reachable, locked_sorted[i]) {
+            add_problem(locked_sorted[i] +
+                ": in ache.lock but not reachable from " +
+                "ache.toml")
+        }
+        i += 1
+    }
+    if is_symlink(".ache-deps") {
+        add_problem(".ache-deps is a symlink")
+        return report_problems()
+    }
+    i = 0
+    while i < len(locked_sorted) {
+        verify_dep(locked_sorted[i],
+            lock_index(locked_sorted[i]))
+        i += 1
+    }
+    // A cycle in the locked graph is an integrity
+    // problem, reported like topo_order's error.
+    let mut remaining = copy(sorted_copy(lk_names))
+    let mut done = [""]
+    clear(done)
+    while len(remaining) > 0 {
+        let mut ready = [""]
+        clear(ready)
+        i = 0
+        while i < len(remaining) {
+            let deps = lock_deps(lock_index(remaining[i]))
+            let mut all_done = true
+            let mut j = 0
+            while j < len(deps) {
+                if !contains_name(done, deps[j]) {
+                    all_done = false
+                }
+                j += 1
+            }
+            if all_done {
+                push(ready, remaining[i])
+            }
+            i += 1
+        }
+        if len(ready) == 0 {
+            add_problem("error: dependency cycle among " +
+                join(sorted_copy(remaining), ", "))
+            break
+        }
+        let mut next = [""]
+        clear(next)
+        i = 0
+        while i < len(remaining) {
+            if contains_name(ready, remaining[i]) {
+                push(done, remaining[i])
+            } else {
+                push(next, remaining[i])
+            }
+            i += 1
+        }
+        remaining = copy(next)
+    }
+    if is_dir(".ache-deps") && !is_symlink(".ache-deps") {
+        let entries = list_dir(".ache-deps")
+        i = 0
+        while i < len(entries) {
+            if !starts_with(entries[i], ".tmp-") &&
+                lock_index(entries[i]) < 0 {
+                add_problem(entries[i] +
+                    ": in .ache-deps/ but not in ache.lock")
+            }
+            i += 1
+        }
+    }
+    if len(problems) > 0 {
+        return report_problems()
+    }
+    print("ok: " + str(len(lk_names)) +
+        " packages verified")
+    return 0
+}
+
+fn report_problems() -> int {
+    let mut i = 0
+    while i < len(problems) {
+        eprint("error[integrity]: " + problems[i])
+        i += 1
+    }
+    eprint("error: verify failed (" + str(len(problems)) +
+        " problems)")
+    return 1
+}
+
+fn main() {
+    if arg_count() != 1 {
+        eprint("usage: ache-pkg verify")
+        exit(2)
+    }
+    exit(verify())
+}

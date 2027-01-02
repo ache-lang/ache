@@ -9,8 +9,11 @@
 // two git guards, so proxy variables and inherited
 // GIT_* settings cannot leak in and any network attempt
 // fails loudly. The package manager itself is still the
-// Python program in tools/ache-pkg; only the test
-// driver moved.
+// Python program in tools/ache-pkg, except verify: the
+// Ache port in tools/pkg-verify.ache is built with the
+// seed below and run against the same fixtures at the
+// points where its parity matters (valid tree, tampered
+// vendor, origins gone, duplicate keys).
 //
 // Usage: pkgdriver SEED ROOT SCRATCH
 // Exits nonzero with a FAIL line on the first mismatch.
@@ -19,6 +22,7 @@
 
 let mut seed = ""
 let mut pkg_tool = ""
+let mut verify_bin = ""
 let mut root = ""
 let mut child_path = "/usr/bin:/bin"
 let mut last_out = ""
@@ -79,6 +83,11 @@ fn pkg(args: [string], workdir: string, want: int) -> string {
         push(argv, a)
     }
     return run_cmd(argv, workdir, want)
+}
+
+// The Ache verify port, same contract as pkg verify.
+fn pkgv(workdir: string, want: int) -> string {
+    return run_cmd([verify_bin], workdir, want)
 }
 
 fn write(path: string, text: string) {
@@ -149,6 +158,9 @@ fn main() {
     if !mkdir_all(root + "/home") {
         fail("scratch home", root)
     }
+    verify_bin = root + "/pkg-verify"
+    run_cmd([seed, "build", repo + "/tools/pkg-verify.ache",
+        "-o", verify_bin], root, 0)
 
     // --- path dep + transitive path dep, build and run ---
     write(root + "/libb/ache.toml",
@@ -180,6 +192,9 @@ fn main() {
     let mut r = run_cmd([app + "/target/app"], app, 0)
     check(r == "42\n", "built app prints 42", r)
     pkg(["verify"], app, 0)
+    r = pkgv(app, 0)
+    check(r == "ok: 2 packages verified\n",
+        "ache verify valid tree", r)
     r = pkg(["tree"], app, 0)
     check(contains(r, "liba 1.2.0") &&
         contains(r, "libb 0.2.0"), "tree lists deps", r)
@@ -208,8 +223,12 @@ fn main() {
         fail("tamper vendored file", vendored)
     }
     pkg(["verify"], app, 1)
+    pkgv(app, 1)
+    check(contains(last_err, "checksum mismatch"),
+        "ache verify catches tamper", last_err)
     pkg(["fetch"], app, 0)
     pkg(["verify"], app, 0)
+    pkgv(app, 0)
 
     // Extra unowned dir in .ache-deps: verify flags,
     // fetch keeps.
@@ -289,6 +308,7 @@ fn main() {
     rename_dir(root + "/liba", root + "/liba-gone")
     rename_dir(root + "/libb", root + "/libb-gone")
     pkg(["verify"], app, 0)
+    pkgv(app, 0)
     pkg(["build", "--locked"], app, 0)
     r = run_cmd([app + "/target/app"], app, 0)
     check(r == "42\n", "offline path dep app runs", r)
@@ -510,6 +530,9 @@ fn main() {
     pkg(["verify"], app_d, 1)
     check(contains(last_err, "duplicate key"),
         "dup lock key named", last_err)
+    pkgv(app_d, 1)
+    check(contains(last_err, "duplicate key"),
+        "ache verify dup lock key named", last_err)
     pkg(["tree"], app_d, 1)
     // Nested duplicate: bogus checksum before the real one.
     let dup_nested = dup_checksum(lock_text)
@@ -531,6 +554,9 @@ fn main() {
     pkg(["verify"], app_d, 1)
     check(contains(last_err, "corrupt vendor marker"),
         "dup marker key rejected", last_err)
+    pkgv(app_d, 1)
+    check(contains(last_err, "corrupt vendor marker"),
+        "ache verify dup marker key rejected", last_err)
     write(marker_path, marker_text)
     pkg(["verify"], app_d, 0)
     // Duplicate keys in ache.toml itself.

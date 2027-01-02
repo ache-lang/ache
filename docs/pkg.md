@@ -164,5 +164,12 @@ manifest, build fails and tells you to run `fetch`.
 - Submodules are not fetched. Git `rev` fetch falls back to a
   full clone; very large histories are slow.
 - The tool is Python 3.11+ (for `tomllib`) and shells out to
-  `git` and the Ache compiler. A self-hosted version waits on the
-  native compiler growing process and SHA-256 support.
+  `git` and the Ache compiler. `verify` is also ported to
+  Ache as `tools/pkg-verify.ache` (build it with
+  `ache build tools/pkg-verify.ache`, run it with no
+  arguments in the package directory): same offline
+  contract, checks, messages, and exit codes, with a few
+  documented fail-closed divergences in its header. The
+  remaining commands stay Python for now; they are the
+  ones that touch the network, rewrite the lock, or shell
+  out to the compiler.
