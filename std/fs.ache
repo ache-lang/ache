@@ -70,13 +70,22 @@
 //   files and directories, depth-first with siblings in sorted
 //   order, root itself excluded, one full path per line.
 //   max_depth 1 lists only root's own entries. "" when root is
-//   not a directory or has no entries within the depth.
+//   not a directory or has no entries within the depth. A
+//   symlinked directory below root is listed but never
+//   descended into, so a symlink cycle cannot loop the walk;
+//   root itself is followed when the caller names a symlink.
 // - fs_find_ext(root, ext, max_depth) -> string: the regular
 //   files in fs_walk whose extension matches, as fs_list_files.
 // - fs_dir_size(root, max_depth) -> int: total byte size of the
 //   regular files under root within the depth; -1 when root is
 //   not a directory. The sum wraps like all int arithmetic.
 // - fs_is_empty_dir(p) -> bool.
+// - fs_remove_tree(p) -> bool: recursively delete a directory
+//   tree, or a single file. Symlinks are never followed: a
+//   symlinked entry -- including p itself -- is unlinked and
+//   its target is untouched. True only when p is gone
+//   afterwards; a missing p is false. Partial failure leaves
+//   whatever could not be removed and is false.
 // - fs_glob_match(pattern, name) -> bool: "*" matches any run of
 //   bytes, "?" exactly one byte, everything else is literal.
 //   Python fnmatch semantics: "*" matches dotfiles too, and
@@ -124,16 +133,17 @@
 // process that opens them.
 //
 // Limits, honestly stated:
-// - Symlinks are followed by every probe and there is no lstat
-//   builtin, so nothing here can see a symlink as itself. A walk
-//   descends into a symlinked directory, and a symlink cycle is
-//   stopped only by max_depth, which is why the depth is a
-//   required argument with no default. For the same reason there
-//   is deliberately no recursive delete or copy-tree: it would
-//   delete through a symlinked directory into its target.
-//   fs_join_under is lexical only and is not a sandbox against
-//   symlinks: a component inside root that links outside it
-//   escapes, undetectably.
+// - The is_symlink builtin sees a symlink as itself, and the
+//   walk, sizing and recursive delete here use it to avoid
+//   following links below the path the caller named. The
+//   other probes (fs_kind, fs_read_or, fs_copy_text) still
+//   follow symlinks, as their entries above say. There is
+//   still no copy-tree. fs_join_under is lexical only and is
+//   not a sandbox against symlinks: a component inside root
+//   that links outside it escapes, undetectably. The symlink
+//   checks are probes, not atomic operations: a path swapped
+//   for a symlink between probe and use (a hostile writer in
+//   the tree) can still redirect a later step.
 // - Text is whole-file and NUL-free. fs_copy_text and
 //   fs_read_or read with read_file, so a file containing a NUL
 //   byte traps with exit 1 instead of copying; for binary data
@@ -154,9 +164,10 @@
 //   fsync, so a crash can still lose the new contents. The
 //   temporary name is timestamped, not reserved: a collision
 //   fails the call instead of clobbering, by design.
-// - Metadata stops at kind and size. There is no modification
-//   time, mode, owner or inode builtin, so "newer than", real
-//   touch, and deduplication by identity cannot be written.
+// - Metadata stops at kind, size and mode. There is no
+//   modification time, owner or inode builtin, so "newer
+//   than", real touch, and deduplication by identity cannot
+//   be written.
 // - fs_walk builds its result by joining subtree strings, so a
 //   very large or deep tree copies path text repeatedly; it is
 //   a listing helper, not a streaming iterator, and there is
@@ -355,7 +366,7 @@ fn fs_list_files(dir: string, ext: string) -> string {
         let name = names[i]
         if want == "" || path_ext(name) == want {
             let full = path_join(dir, name)
-            if is_file(full) {
+            if is_file(full) && !is_symlink(full) {
                 push(out, full)
             }
         }
@@ -371,7 +382,7 @@ fn fs_walk_into(dir: string, depth_left: int) -> string {
     while i < len(names) {
         let full = path_join(dir, names[i])
         push(out, full)
-        if depth_left > 1 && is_dir(full) {
+        if depth_left > 1 && is_dir(full) && !is_symlink(full) {
             let sub = fs_walk_into(full, depth_left - 1)
             if sub != "" {
                 push(out, sub)
@@ -407,7 +418,7 @@ fn fs_find_ext(root: string, ext: string,
     let mut i = 0
     while i < len(paths) {
         if (want == "" || path_ext(paths[i]) == want) &&
-           is_file(paths[i]) {
+           is_file(paths[i]) && !is_symlink(paths[i]) {
             push(out, paths[i])
         }
         i += 1
@@ -421,7 +432,10 @@ fn fs_dir_size_into(dir: string, depth_left: int) -> int {
     let mut i = 0
     while i < len(names) {
         let full = path_join(dir, names[i])
-        if is_file(full) {
+        if is_symlink(full) {
+            // A link contributes neither its target's size
+            // nor a descent into it.
+        } else if is_file(full) {
             total += file_size(full)
         } else {
             if depth_left > 1 && is_dir(full) {
@@ -444,6 +458,32 @@ fn fs_dir_size(root: string, max_depth: int) -> int {
         return 0
     }
     return fs_dir_size_into(root, max_depth)
+}
+
+fn fs_remove_tree(p: string) -> bool {
+    if is_symlink(p) || !is_dir(p) {
+        // A symlink (to anything), a file, a fifo and a
+        // missing path all take the unlink path; only a
+        // real directory is descended into, so a link's
+        // target is never deleted through it.
+        if !file_exists(p) && !is_symlink(p) {
+            return false
+        }
+        return remove_file(p)
+    }
+    let names = list_dir(p)
+    let mut ok = true
+    let mut i = 0
+    while i < len(names) {
+        if !fs_remove_tree(path_join(p, names[i])) {
+            ok = false
+        }
+        i += 1
+    }
+    if !remove_dir(p) {
+        ok = false
+    }
+    return ok
 }
 
 fn fs_is_empty_dir(p: string) -> bool {
