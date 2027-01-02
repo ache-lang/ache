@@ -6934,6 +6934,17 @@ fn main() {
     print(json_stringify(nest))
     print(json_int(json_get(json_get(nest, "a"), "z")))
     print(json_get(json_get(nest, "a"), "x"))
+    print(json_stringify(json_parse_strict(
+        "{\"a\":1,\"b\":{\"a\":2}}")))
+    print(json_parse_strict("{\"a\":1,\"a\":2}"))
+    print(json_error_offset())
+    print(json_error_message())
+    print(json_parse_strict(
+        "{\"a\":{\"x\":1,\"\\u0078\":2}}"))
+    print(json_error_offset())
+    print(json_error_message())
+    print(json_stringify(json_parse(
+        "{\"a\":1,\"a\":2}")))
     json_reset()
     let fresh = json_parse("[1]")
     print(json_stringify(fresh))
@@ -6969,6 +6980,14 @@ null
 {"a":{"z":3}}
 3
 -1
+{"a":1,"b":{"a":2}}
+-1
+7
+duplicate key 'a'
+-1
+12
+duplicate key 'x'
+{"a":2}
 [1]
 -1
 1

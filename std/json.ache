@@ -25,7 +25,12 @@
 //   rejected: Ache strings cannot contain a NUL byte. Lone surrogate
 //   escapes are rejected. Raw input must be valid UTF-8; a BOM is
 //   rejected. Duplicate object keys keep the first position and the
-//   last value.
+//   last value under json_parse; json_parse_strict instead rejects
+//   a duplicate key at any depth (the error offset is the opening
+//   quote of the repeated key, and the message names the key), for
+//   manifests and other files where two values for one key would
+//   mean different things to different parsers. Keys compare after
+//   decoding, so "a" and "\u0061" are duplicates of each other.
 // - Nesting deeper than 512 containers is rejected.
 // - json_parse and json_stringify are not reentrant (parser and
 //   output builder state are module globals).
@@ -57,6 +62,7 @@ let mut json_src = ""
 let mut json_pos = 0
 let mut json_err_offset = 0
 let mut json_err_msg = ""
+let mut json_strict_dupes = false
 
 // Stringify builder state.
 let mut json_out_parts = [""]
@@ -940,9 +946,14 @@ fn json_parse_object(depth: int) -> int {
         if byte_at(json_src, json_pos) != 34 {
             return json_fail(json_pos, "object key must be a string")
         }
+        let key_start = json_pos
         let key = json_parse_string()
         if json_str_failed {
             return -1
+        }
+        if json_strict_dupes && json_get(obj, key) != -1 {
+            return json_fail(key_start,
+                "duplicate key '" + key + "'")
         }
         json_skip_ws()
         if json_pos >= len(json_src) {
@@ -974,12 +985,14 @@ fn json_parse_object(depth: int) -> int {
     return -1
 }
 
-fn json_parse(src: string) -> int {
+fn json_parse_mode(src: string, strict: bool) -> int {
     json_src = src
     json_pos = 0
     json_err_offset = 0
     json_err_msg = ""
+    json_strict_dupes = strict
     let root = json_parse_value(0)
+    json_strict_dupes = false
     if root == -1 {
         return -1
     }
@@ -988,6 +1001,17 @@ fn json_parse(src: string) -> int {
         return json_fail(json_pos, "trailing data after value")
     }
     return root
+}
+
+fn json_parse(src: string) -> int {
+    return json_parse_mode(src, false)
+}
+
+// Like json_parse, but a repeated object key at any depth is an
+// error (see the header). Everything else, including the error
+// offsets for other failures, is identical.
+fn json_parse_strict(src: string) -> int {
+    return json_parse_mode(src, true)
 }
 
 fn json_escape_into(s: string) {
