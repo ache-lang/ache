@@ -8,6 +8,11 @@
 # (every required PASS line must actually have been printed).
 # Adding or removing a group or corpus entry means updating
 # this file in the same commit; that edit is the review point.
+# Runner and sub-driver invocations are pinned as counts
+# too: deleting the invocation while keeping its PASS echo
+# (or deleting a pass-manifest runtime check) must fail
+# the static check, not pass silently. Duplicate entries
+# fail the static check.
 # Fields are tab-separated:
 #   pass        <file> <PASS line, or its static prefix when
 #                       the line ends with a runtime value>
@@ -355,3 +360,33 @@ pass	tests/acheb-fuzz.ache	PASS acheb fuzz (
 pass	tests/acheb-fuzz.ache	PASS acheb fuzz selftest (
 pass	tests/pass-manifest.ache	PASS pass manifest static check
 pass	tests/pass-manifest.ache	PASS pass manifest runtime check for
+pass	tests/format_constants.ache	PASS format constants (
+conditional	tests/z3_proof.ache	PASS z3 proof:	SKIP z3 proof:
+pass	tests/bootstrap.ache	PASS bootstrap stage0 hash verified
+pass	tests/bootstrap.ache	PASS bootstrap fixed point: generations
+pass	tests/bootstrap.ache	PASS bootstrap historical rebuild: frozen seed
+pass	tests/bootstrap.ache	PASS bootstrap stage0 provenance: source rev
+pass	tests/bootstrap.ache	ALL BOOTSTRAP TESTS PASS
+skip	tests/bootstrap.ache	1	SKIP bootstrap: Linux x86-64 required
+count	tests/run.sh	1	"\$T/pass-manifest" static
+count	tests/run.sh	8	"\$T/pass-manifest" runtime
+count	tests/run.sh	1	"\$T/ache-test-runner" \.
+count	tests/run.sh	1	\$TO "\$T/platform-real-runner"
+count	tests/run.sh	1	\$TO "\$T/format-constants"
+count	tests/run.sh	2	ache-diff-fuzz" (--selftest|"\$SEED")
+count	tests/run.sh	2	^ +"PASS differential fuzz
+count	tests/run.sh	2	"\$T/ache-gallerycheck" (examples|docs)
+count	tests/run.sh	2	ache-acheb-fuzz" (--selftest|"\$SEED")
+count	tests/run.sh	1	\$TO "\$T/ache-lspdriver"
+count	tests/run.sh	2	"\$T/ache-pkgdriver" "\$SEED"
+count	tests/run.sh	15	^\$TO(_LONG)? "\$T/ache-[a-z]+oracle"
+count	tests/run.sh	13	"\$T/ache-structcheck" [a-z-]+[[:space:]]
+count	tests/run.sh	1	^export -n .*PASS_MANIFEST_LOG
+count	tests/run.sh	0	^export T$
+count	tests/native.sh	1	"\$tmp/pass-manifest" static
+count	tests/native.sh	3	"\$tmp/pass-manifest" runtime
+count	tests/native.sh	1	"\$tmp/native-runner" "\$root"
+count	tests/native.sh	1	"\$tmp/z3-proof" "\$w/N3"
+count	tests/native.sh	1	^export -n .*PASS_MANIFEST_LOG
+count	tests/native.sh	0	seed_reject\(\)|run_probe\(\)|struct_probe\(\)|enum_probe\(\)|rx_size\(\)|snapshot\.ache
+count	tests/native.ache	1	PASS native differential fuzz \(24 cases

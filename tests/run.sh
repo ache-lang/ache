@@ -19,12 +19,23 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/ache-tests.XXXXXXXX") || {
 }
 # TMPDIR may be relative; pin $T to an absolute path so cleanup and
 # child processes survive any cwd change. T is never reassigned
-# below; it is exported for the python3 heredoc child.
+# below, and it is not exported: no child needs the scratch
+# path from its environment, and an exported T (or an exported
+# PASS_MANIFEST_LOG inherited from the caller, which would keep
+# its export attribute through the assignment below) would hand
+# every child the path of the PASS log and pin to forge lines
+# in. Unexport the suite's own variables and drop compiler
+# knobs a caller could leak in; groups that need one set it
+# explicitly for that child.
 case "$T" in
     /*) ;;
     *) T="$PWD/$T" ;;
 esac
-export T
+export -n T SEED TO TO_LONG TO5 PASS_MANIFEST_LOG \
+    _PASS_MANIFEST_STDOUT_ID _pm_pid _pm_line \
+    stage0_file stage0_hash
+unset ACHE_MAX_SOURCE_BYTES ACHE_MAX_DUMP_BYTES \
+    ACHE_HASH_SEED ACHE_NO_SIMD ACHE_SEED
 # Preserve the exit code exactly: under set -e a failing rm in a
 # bare EXIT trap would mask the real result. The kill reaps the
 # one background job (the fifo writer) if the suite dies before
@@ -195,7 +206,12 @@ grep -Fxq 'PASS tests/platform-real.ache checks' \
     tests/format_constants.ache -o "$T/format-constants" \
     || { echo "FAIL tests/format_constants.ache build"; exit 1; }
 $TO "$T/format-constants" compiler/module.ache FORMAT.md \
-    || { echo "FAIL format constants"; exit 1; }
+    > "$T/format-constants.out" \
+    || { cat "$T/format-constants.out"; echo "FAIL format constants"; exit 1; }
+cat "$T/format-constants.out"
+"$T/pass-manifest" runtime . tests/format_constants.ache \
+    "$T/format-constants.out" "$T/pass-manifest.pin" \
+    || exit 1
 echo "PASS format constants"
 # examples/vision/hello.ache is a lex/parse fixture only:
 # check rejects it, and it must stay out of the runnable
@@ -1597,8 +1613,20 @@ diff "$T/ache-stage2.c" "$T/ache-stage3.c"
     -o "$T/ache-diff-fuzz" \
     || { echo "FAIL tests/diff-fuzz.ache build"; exit 1; }
 mkdir -p $T/ache-difffuzz
-$TO "$T/ache-diff-fuzz" --selftest
-"$T/ache-diff-fuzz" "$SEED" $T/ache-lex $T/ache-parse $T/ache-check $T/ache-emit $T/ache-difffuzz
+$TO "$T/ache-diff-fuzz" --selftest > "$T/diff-fuzz.out" \
+    || { cat "$T/diff-fuzz.out"; echo "FAIL differential fuzz selftest"; exit 1; }
+"$T/ache-diff-fuzz" "$SEED" $T/ache-lex $T/ache-parse $T/ache-check $T/ache-emit $T/ache-difffuzz \
+    >> "$T/diff-fuzz.out" \
+    || { cat "$T/diff-fuzz.out"; echo "FAIL differential fuzz"; exit 1; }
+cat "$T/diff-fuzz.out"
+# The driver's third line (native differential fuzz) is
+# printed by its --native mode inside tests/native.ache,
+# which fails unless that line appears in the captured
+# output there; these two modes are checked here.
+"$T/pass-manifest" runtime . tests/diff-fuzz.ache \
+    "$T/diff-fuzz.out" "$T/pass-manifest.pin" \
+    "PASS differential fuzz (" \
+    "PASS differential fuzz selftest (" || exit 1
 echo "PASS differential fuzz"
 printf 'struct A { b: B }\nstruct B { a: A }\nfn main() {}\n' > "$T/ache-diag-cyclic.ache"
 rc=0; "$SEED" check "$T/ache-diag-cyclic.ache" 2> "$T/ache-diag-cyclic.err" || rc=$?
@@ -12940,7 +12968,15 @@ cmp "$T/ache-fib.acheb" "$T/ache-fib2.acheb" || { echo "FAIL pack determinism"; 
 "$T/ache-unified" build --target linux-x86_64 tests/acheb-fuzz.ache \
     -o "$T/ache-acheb-fuzz" \
     || { echo "FAIL tests/acheb-fuzz.ache build"; exit 1; }
-$TO "$T/ache-acheb-fuzz" "$SEED" "$T/ache-fib.acheb" "$T/ache-ctxok.acheb"
+$TO "$T/ache-acheb-fuzz" --selftest "$T/ache-fib.acheb" \
+    "$T/ache-ctxok.acheb" > "$T/acheb-fuzz.out" \
+    || { cat "$T/acheb-fuzz.out"; echo "FAIL acheb fuzz selftest"; exit 1; }
+$TO "$T/ache-acheb-fuzz" "$SEED" "$T/ache-fib.acheb" "$T/ache-ctxok.acheb" \
+    >> "$T/acheb-fuzz.out" \
+    || { cat "$T/acheb-fuzz.out"; echo "FAIL acheb fuzz"; exit 1; }
+cat "$T/acheb-fuzz.out"
+"$T/pass-manifest" runtime . tests/acheb-fuzz.ache \
+    "$T/acheb-fuzz.out" "$T/pass-manifest.pin" || exit 1
 echo "PASS acheb fuzz"
 # A standard-stream alias is the stream: /proc/self/fd/1 or
 # /dev/./stdout must not reopen (and truncate) the redirected
@@ -13038,8 +13074,11 @@ echo "PASS fmt fixtures"
     || { echo "FAIL tests/lspdriver.ache build"; exit 1; }
 mkdir -p "$T/lsp-driver"
 $TO "$T/ache-lspdriver" "$SEED" "$T/ache-fmt" . \
-    "$T/lsp-driver" \
-    || { echo "FAIL lsp driver"; exit 1; }
+    "$T/lsp-driver" > "$T/lsp-driver.out" \
+    || { cat "$T/lsp-driver.out"; echo "FAIL lsp driver"; exit 1; }
+cat "$T/lsp-driver.out"
+"$T/pass-manifest" runtime . tests/lspdriver.ache \
+    "$T/lsp-driver.out" "$T/pass-manifest.pin" || exit 1
 echo "PASS lsp driver"
 # Package manager: tools/ache-pkg against path and file:// git
 # fixtures built under $T -- no network, HOME pinned into scratch.
@@ -13052,11 +13091,16 @@ echo "PASS lsp driver"
     || { echo "FAIL tests/pkgdriver.ache build"; exit 1; }
 if command -v timeout > /dev/null 2>&1; then
     timeout 180 "$T/ache-pkgdriver" "$SEED" . "$T" \
-        || { echo "FAIL pkg driver"; exit 1; }
+        > "$T/pkg-driver.out" \
+        || { cat "$T/pkg-driver.out"; echo "FAIL pkg driver"; exit 1; }
 else
     "$T/ache-pkgdriver" "$SEED" . "$T" \
-        || { echo "FAIL pkg driver"; exit 1; }
+        > "$T/pkg-driver.out" \
+        || { cat "$T/pkg-driver.out"; echo "FAIL pkg driver"; exit 1; }
 fi
+cat "$T/pkg-driver.out"
+"$T/pass-manifest" runtime . tests/pkgdriver.ache \
+    "$T/pkg-driver.out" "$T/pass-manifest.pin" || exit 1
 echo "PASS pkg driver"
 # VS Code extension: JSON is strict, and the TextMate grammar
 # tokenizes its fixtures to the asserted scopes. The manifest
