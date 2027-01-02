@@ -25,6 +25,17 @@ if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
     echo "SKIP native: Linux x86-64 required"
     exit 0
 fi
+# Unexport the suite's own variables: an exported
+# PASS_MANIFEST_LOG inherited from the caller would keep
+# its export attribute through the assignment below and
+# hand every child the PASS log path to forge lines in.
+# Drop compiler knobs a caller could leak in; groups that
+# need one set it explicitly for that child.
+export -n tmp root w PASS_MANIFEST_LOG \
+    _PASS_MANIFEST_STDOUT_ID _pm_pid _pm_line \
+    stage0_file stage0_hash
+unset ACHE_MAX_SOURCE_BYTES ACHE_MAX_DUMP_BYTES \
+    ACHE_HASH_SEED ACHE_NO_SIMD ACHE_SEED
 tmp=$(mktemp -d)
 # TMPDIR may be relative; pin $tmp absolute before cd "$w" below,
 # or every later "$tmp/..." and the cleanup resolve inside $w.
@@ -225,6 +236,8 @@ timeout 300 "$tmp/z3-proof" "$w/N3" \
     >"$tmp/z3.out" 2>&1 \
     || { cat "$tmp/z3.out"; echo "FAIL z3 proof"; exit 1; }
 cat "$tmp/z3.out"
+"$tmp/pass-manifest" runtime "$root" tests/z3_proof.ache \
+    "$tmp/z3.out" "$tmp/pass-manifest.pin" || exit 1
 if grep -q '^PASS z3 proof' "$tmp/z3.out"; then
     echo "PASS z3 proof"
 elif grep -q '^SKIP z3 proof' "$tmp/z3.out"; then
@@ -237,150 +250,6 @@ fi
 # tests/native.ache, run above (the runner pins its
 # own mask with umask_set and the child build inherits
 # it). The CLI output-contract groups live there too.
-# The checker decides what is legal: a program the seed rejects must
-# come back from the native compiler with the same stdout, stderr
-# and exit status, and leave no output file.
-seed_reject() {
-    local want=0 got=0
-    "$tmp/seed" check "$1" </dev/null \
-        >"$tmp/reference.out" 2>"$tmp/reference.err" || want=$?
-    rm -f rejected.bin rejected.bin.ache-tmp
-    timeout 30 env -i PATH=/none ./N3 build "$1" -o rejected.bin </dev/null \
-        >"$tmp/actual.out" 2>"$tmp/actual.err" || got=$?
-    if [[ $want != 1 || $got != 1 || -e rejected.bin ||
-          -e rejected.bin.ache-tmp ]] ||
-       ! cmp "$tmp/reference.out" "$tmp/actual.out" ||
-       ! cmp "$tmp/reference.err" "$tmp/actual.err"; then
-        echo "FAIL native rejection of $1: status $got, seed $want"
-        cat "$tmp/reference.err" "$tmp/actual.err"
-        exit 1
-    fi
-}
-# RX segment size (first program header p_filesz), for
-# the everything-program probe below. The selective-
-# runtime size probes themselves live in tests/native.ache.
-rx_size() {
-    local phoff
-    phoff=$(od -An -tu8 -j 32 -N 8 "$1" | tr -d ' ')
-    od -An -tu8 -j $((phoff + 32)) -N 8 "$1" | tr -d ' '
-}
-# The stack overflow guard group lives in
-# tests/native.ache, run above.
-# for-in iterates a snapshot of the elements taken at loop
-# entry, matching the seed: writes and pushes through the
-# source array inside the body are not visited.
-cat >snapshot.ache <<'EOF'
-fn main() {
-    let mut ys = [10, 20, 30]
-    let mut total = 0
-    for y in ys {
-        ys[1] = 99
-        ys[2] = 88
-        push(ys, 1000)
-        total += y
-    }
-    print(total)
-    print(len(ys))
-    let mut ws = ["a", "b", "c"]
-    for w in ws {
-        ws[1] = "Z"
-        ws[2] = "Y"
-        print(w)
-    }
-}
-EOF
-# Differential probe helper for the groups below: build
-# with N3 and the seed, run both, and compare stdout,
-# stderr and exit status byte for byte. The trap-only
-# paths and the maps example and map probes that used
-# to sit here live in tests/native.ache.
-run_probe() {
-    local name=$1
-    local want=${2:-0}
-    timeout 30 env -i PATH=/none ./N3 build "$name.ache" -o "$name.bin"
-    "$tmp/seed" build "$name.ache" -o "$name.ref"
-    probe_status=0
-    timeout 30 env -i PATH=/none "./$name.bin" \
-        >"$tmp/actual.out" 2>"$tmp/actual.err" || probe_status=$?
-    probe_ref_status=0
-    timeout 30 env -i PATH=/none "./$name.ref" \
-        >"$tmp/reference.out" 2>"$tmp/reference.err" || probe_ref_status=$?
-    [[ $probe_status == "$want" && $probe_ref_status == "$want" ]]
-    cmp "$tmp/reference.out" "$tmp/actual.out"
-    cmp "$tmp/reference.err" "$tmp/actual.err"
-}
-# The struct probes, match and enums/types examples,
-# enum/match probes, float and reserved-name enum
-# probes, string builtin probes, parse_int traps,
-# string search and shaping probes, and the
-# index_of_from and repeat trap groups live in
-# tests/native.ache, run above. The probe helpers
-# below stay for the later groups that still use them.
-struct_probe() {
-    local name=$1
-    timeout 30 env -i PATH=/none ./N3 build "$name.ache" -o "$name.bin"
-    "$tmp/seed" build "$name.ache" -o "$name.ref"
-    probe_status=0
-    timeout 30 env -i PATH=/none "./$name.bin" \
-        >"$tmp/actual.out" 2>"$tmp/actual.err" || probe_status=$?
-    probe_ref_status=0
-    timeout 30 env -i PATH=/none "./$name.ref" \
-        >"$tmp/reference.out" 2>"$tmp/reference.err" || probe_ref_status=$?
-    [[ $probe_status == "$probe_ref_status" ]]
-    cmp "$tmp/reference.out" "$tmp/actual.out"
-    cmp "$tmp/reference.err" "$tmp/actual.err"
-}
-enum_probe() {
-    local name=$1
-    timeout 30 env -i PATH=/none ./N3 build "$name.ache" -o "$name.bin"
-    "$tmp/seed" build "$name.ache" -o "$name.ref"
-    probe_status=0
-    timeout 30 env -i PATH=/none "./$name.bin" \
-        >"$tmp/actual.out" 2>"$tmp/actual.err" || probe_status=$?
-    probe_ref_status=0
-    timeout 30 env -i PATH=/none "./$name.ref" \
-        >"$tmp/reference.out" 2>"$tmp/reference.err" || probe_ref_status=$?
-    [[ $probe_status == "$probe_ref_status" ]]
-    cmp "$tmp/reference.out" "$tmp/actual.out"
-    cmp "$tmp/reference.err" "$tmp/actual.err"
-}
-# The pad/replace/fields, pad trap, path builtin,
-# time/abs/min/max, array mutator, for-in shrink,
-# sort, env_get/env_has, write_file/append_file,
-# list_dir/is_dir/mkdir and list_dir open trap
-# groups live in tests/native.ache, run above.
-# The to_bytes/from_bytes, stdin, bool/void position,
-# gcd/lcm, mkdir_all/copy_file, last-eleven rejection,
-# builtin coverage, final-twelve, last-six, last
-# argument register, frameless, identifier shortcut,
-# branch condition and constant folding value groups
-# live in tests/native.ache, run above.
-# The mid constant-folding through option result
-# groups live in tests/native.ache, run above.
-# The subset rejections, source module, stack
-# parameter, global initializer, legal shape,
-# dead-function, runtime trap and join/length
-# groups live in tests/native.ache, run above.
-# The late quadratic, arena, read_file, budget and
-# path groups live in tests/native.ache, run above.
-
-# (source budget: see above)
-
-# (path escaping: see above)
-# The differential-fuzz, peak_rss/cpu_time and
-# arena-stdin groups live in tests/native.ache,
-# run above.
-# (peak_rss/cpu_time: see above)
-# (arena stdin: see above)
-# The finish-semantics groups (/dev/full, closed
-# fds, size limit) live in tests/native.ache, run
-# above; the size limit is the runner's own fsize
-# rlimit inherited by the child, no python driver.
-# The for-range scan-budget group lives in
-# tests/native.ache, run above.
-# The proc_run, umask_set, symlink/fifo,
-# field-chain and compiler-sources groups live in
-# tests/native.ache, run above.
 "$tmp/pass-manifest" runtime "$root" tests/native.sh \
     "$PASS_MANIFEST_LOG" "$tmp/pass-manifest.pin" \
     || exit 1

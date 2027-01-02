@@ -52,7 +52,9 @@ fn build_clean(label: string, compiler: string,
     src: string, out: string, workdir: string) {
     run_ok(label, [compiler, "build", src, "-o", out],
         workdir, ["PATH=/none"], 1)
-    make_executable(out)
+    if !make_executable(out) {
+        fail("FAIL bootstrap: cannot chmod " + out)
+    }
 }
 
 fn manifest_value(manifest: string, key: string) -> string {
@@ -280,7 +282,9 @@ fn assemble_sources(check_src: string, elf_src: string,
     if count_occurrences(assembled, "\nfn main()") != 1 {
         fail("FAIL bootstrap: assembled main count")
     }
-    write_file(out, assembled)
+    if !write_file(out, assembled) {
+        fail("FAIL bootstrap: cannot write " + out)
+    }
 }
 
 fn git_show(rev: string, path: string,
@@ -457,9 +461,13 @@ fn main() {
     // Copy stage0 into private scratch first, then verify
     // the copy that will actually execute (no hash-then-copy
     // window on the working-tree file).
-    write_bytes(tmp + "/seed",
-        read_bytes(join_path(stage0_file)))
-    make_executable(tmp + "/seed")
+    if !write_bytes(tmp + "/seed",
+            read_bytes(join_path(stage0_file))) {
+        fail("FAIL bootstrap: cannot write seed copy")
+    }
+    if !make_executable(tmp + "/seed") {
+        fail("FAIL bootstrap: cannot chmod seed copy")
+    }
     let actual = sha256_of(tmp + "/seed")
     if actual != stage0_sha {
         eprint("FAIL bootstrap: stage0 hash mismatch")
@@ -493,7 +501,9 @@ fn main() {
         ["cc", "-O1", "-Dache_native_main=main",
          tmp + "/frozen_native_build.c", "-o", tmp + "/stage0"],
         root, [], 0)
-    make_executable(tmp + "/stage0")
+    if !make_executable(tmp + "/stage0") {
+        fail("FAIL bootstrap: cannot chmod stage0 copy")
+    }
     // Current sources from the working tree, so an uncommitted
     // compiler change that breaks the chain fails here.
     assemble_current(w + "/native-current.ache")
@@ -570,8 +580,10 @@ fn main() {
     print("PASS bootstrap stage0 provenance: source rev " +
         "rebuilds stage0")
     // The rebuilt compiler actually works.
-    write_file(w + "/hello.ache",
-        read_file(join_path("examples/hello.ache")))
+    if !write_file(w + "/hello.ache",
+            read_file(join_path("examples/hello.ache"))) {
+        fail("FAIL bootstrap: cannot write hello.ache")
+    }
     build_clean("hello", w + "/gen-" + str(gen) + ".bin",
         w + "/hello.ache", w + "/hello.bin", w)
     let hello_rc = run([w + "/hello.bin"], tmp + "/hello.out",
