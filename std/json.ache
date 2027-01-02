@@ -231,7 +231,7 @@ fn json_overwrite(dst: int, src: int) {
     json_arena_first[dst] = json_arena_first[src]
     json_arena_last[dst] = json_arena_last[src]
     json_arena_count[dst] = json_arena_count[src]
-    json_arena_parent[src] = dst
+    json_arena_parent[src] = -1
     let mut cur = json_arena_first[dst]
     while cur != -1 {
         json_arena_parent[cur] = dst
@@ -354,9 +354,6 @@ fn json_len(node: int) -> int {
     return -1
 }
 
-// O(index): walks the sibling list from the head. For a
-// whole-container pass use the cursor below; looping
-// json_child over every index is quadratic in the width.
 fn json_child(node: int, index: int) -> int {
     if index < 0 {
         return -1
@@ -371,25 +368,6 @@ fn json_child(node: int, index: int) -> int {
         cur = json_arena_next[cur]
     }
     return -1
-}
-
-// Cursor iteration over children, O(1) per step:
-//   let mut cur = json_first_child(node)
-//   while cur != -1 { ...; cur = json_next_sibling(cur) }
-// Object members come in insertion order with json_key set.
-// Do not mutate the container while iterating.
-fn json_first_child(node: int) -> int {
-    if !json_valid(node) {
-        return -1
-    }
-    return json_arena_first[node]
-}
-
-fn json_next_sibling(node: int) -> int {
-    if !json_valid(node) {
-        return -1
-    }
-    return json_arena_next[node]
 }
 
 fn json_get(node: int, key: string) -> int {
