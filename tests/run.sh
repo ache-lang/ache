@@ -11247,10 +11247,9 @@ echo "PASS math differential"
 # under $T, diffs driver output and the resulting on-disk state
 # against os/shutil/fnmatch, and pins the divergences explicitly:
 # listings are newline-joined strings (arrays cannot be
-# returned), a broken symlink is "missing", walk follows
-# symlinked directories and is stopped only by its depth cap,
-# and there is no recursive delete to test because the module
-# deliberately does not offer one.
+# returned), a broken symlink is "missing", walk lists but
+# never descends a symlinked directory, and fs_remove_tree
+# unlinks symlinks instead of deleting through them.
 cat std/fs.ache > "$T/ache-fs-driver.ache"
 cat >> "$T/ache-fs-driver.ache" <<'EOF'
 
@@ -11334,6 +11333,10 @@ fn main() -> int {
     }
     if mode == "dir_size" {
         print(fs_dir_size(arg(2), parse_int(arg(3))))
+        return 0
+    }
+    if mode == "remove_tree" {
+        print(bool_int(fs_remove_tree(arg(2))))
         return 0
     }
     if mode == "empty_dir" {
@@ -11550,15 +11553,16 @@ check("move", ["move", work, moved], "0")
 check("move", ["move", os.path.join(work, "nope"), moved], "0")
 
 # Listing, walking, sizing against os models. The walk model
-# follows symlinked directories exactly as the module does and
-# stops at the same depth cap.
+# lists symlinked directories but never descends them, exactly
+# as the module does.
 def walk_model(root, max_depth):
     out = []
     def into(d, left):
         for name in sorted(os.listdir(d)):
             full = os.path.join(d, name)
             out.append(full)
-            if left > 1 and os.path.isdir(full):
+            if left > 1 and os.path.isdir(full) \
+                    and not os.path.islink(full):
                 into(full, left - 1)
     if max_depth > 0 and os.path.isdir(root):
         into(root, max_depth)
@@ -11574,6 +11578,7 @@ for ext in ["txt", ".txt", "md", "", "log", "TXT"]:
         else "." + ext
     want = [os.path.join(tree, n) for n in sorted(os.listdir(tree))
             if os.path.isfile(os.path.join(tree, n))
+            and not os.path.islink(os.path.join(tree, n))
             and (want_ext == ""
                  or os.path.splitext(n)[1] == want_ext
                  and not (n.startswith(".")
@@ -11589,7 +11594,7 @@ check("walk", ["walk", os.path.join(tree, "a.txt"), "3"], "[]")
 for ext, depth in [("txt", 9), ("log", 2), ("", 1)]:
     want_ext = "." + ext if ext else ""
     want = [p for p in walk_model(tree, depth)
-            if os.path.isfile(p)
+            if os.path.isfile(p) and not os.path.islink(p)
             and (want_ext == ""
                  or os.path.splitext(os.path.basename(p))[1]
                  == want_ext)]
@@ -11597,14 +11602,62 @@ for ext, depth in [("txt", 9), ("log", 2), ("", 1)]:
           join_lines(want))
 for depth in [0, 1, 2, 9]:
     want = sum(os.path.getsize(p) for p in walk_model(tree, depth)
-               if os.path.isfile(p)) if depth else 0
+               if os.path.isfile(p)
+               and not os.path.islink(p)) if depth else 0
     check("dir_size", ["dir_size", tree, str(depth)], str(want))
 check("dir_size", ["dir_size", os.path.join(tree, "a.txt"), "3"],
       "-1")
 check("empty_dir", ["empty_dir", os.path.join(tree, "empty_dir")],
       "1")
 check("empty_dir", ["empty_dir", tree], "0")
-check("empty_dir", ["empty_dir", os.path.join(tree, "a.txt")], "0")
+check("empty_dir", ["empty_dir", os.path.join(tree, "a.txt")],
+      "0")
+
+# A symlink cycle neither loops the walk nor the sizing, at
+# any depth.
+os.symlink(tree, os.path.join(tree, "sub", "cycle"))
+for depth in [3, 9]:
+    check("walk", ["walk", tree, str(depth)],
+          join_lines(walk_model(tree, depth)))
+check("dir_size", ["dir_size", tree, "9"],
+      str(sum(os.path.getsize(p) for p in walk_model(tree, 9)
+              if os.path.isfile(p) and not os.path.islink(p))))
+os.unlink(os.path.join(tree, "sub", "cycle"))
+
+# fs_remove_tree: a tree containing symlinks to outside it
+# deletes the links, never their targets; the root itself
+# being a symlink unlinks only the link; missing is false.
+victim = os.path.join(ROOT, "victim")
+os.makedirs(victim)
+with open(os.path.join(victim, "keep.txt"), "w") as f:
+    f.write("keep")
+doomed = os.path.join(ROOT, "doomed")
+os.makedirs(os.path.join(doomed, "inner"))
+with open(os.path.join(doomed, "inner", "x.txt"), "w") as f:
+    f.write("x")
+os.symlink(victim, os.path.join(doomed, "link_out"))
+os.symlink(os.path.join(victim, "keep.txt"),
+           os.path.join(doomed, "link_file_out"))
+os.symlink("nope", os.path.join(doomed, "broken"))
+check("remove_tree", ["remove_tree", doomed], "1")
+total += 1
+if os.path.lexists(doomed) or \
+        open(os.path.join(victim, "keep.txt")).read() != "keep":
+    fails += 1
+    print("FAIL fs remove_tree state")
+root_link = os.path.join(ROOT, "root_link")
+os.symlink(victim, root_link)
+check("remove_tree", ["remove_tree", root_link], "1")
+total += 1
+if os.path.lexists(root_link) or not os.path.isdir(victim):
+    fails += 1
+    print("FAIL fs remove_tree root symlink state")
+check("remove_tree", ["remove_tree", os.path.join(ROOT, "nope")],
+      "0")
+single = os.path.join(ROOT, "single.txt")
+with open(single, "w") as f:
+    f.write("s")
+check("remove_tree", ["remove_tree", single], "1")
 
 # Glob matching against fnmatch, minus its character classes,
 # which the module deliberately treats as literal bytes.
