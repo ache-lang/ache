@@ -54,23 +54,62 @@ let mut fsrc = ""
 // End index just past an f-string starting at i (f then quote),
 // or past a hole starting just after its {. The whole f-string
 // is one verbatim token: spacing inside holes is the author's.
-fn scan_hole(start: int) -> int {
+// Its lexing still mirrors the compiler lexer, though: an
+// unterminated f-string or hole, a single } in the literal
+// text, an invalid escape, a newline, or a comment inside a
+// hole is a lex error and is refused, never formatted. An
+// f-string cannot span lines, so error columns are offsets
+// from the f on the same line.
+fn fstr_die(line: int, col: int, msg: string) {
+    eprint("error " + str(line) + ":" + str(col) + " " + msg)
+    exit(1)
+}
+
+fn valid_escape(e: int) -> bool {
+    return e == 110 || e == 116 || e == 114 || e == 92 || e == 34
+}
+
+fn scan_hole(start: int, line: int, fstart: int, fcol: int) -> int {
     let mut i = start
     let n = len(fsrc)
     let mut depth = 1
     while i < n && depth > 0 {
         let c = byte_at(fsrc, i)
-        if c == 34 {
+        if c == 10 {
+            fstr_die(line, fcol + start - 1 - fstart,
+                "unterminated f-string hole")
+        } else if c == 47 && i + 1 < n && byte_at(fsrc, i + 1) == 47 {
+            fstr_die(line, fcol + i - fstart,
+                "comment inside f-string hole")
+        } else if c == 34 {
+            let qcol = fcol + i - fstart
             i += 1
-            while i < n && byte_at(fsrc, i) != 34 {
-                if byte_at(fsrc, i) == 92 {
+            let mut closed = false
+            while i < n && !closed {
+                let d = byte_at(fsrc, i)
+                if d == 10 {
+                    fstr_die(line, qcol, "unterminated string")
+                } else if d == 92 {
+                    if i + 1 >= n || byte_at(fsrc, i + 1) == 10 {
+                        fstr_die(line, qcol, "unterminated string")
+                    }
+                    if !valid_escape(byte_at(fsrc, i + 1)) {
+                        fstr_die(line, fcol + i - fstart,
+                            "invalid escape sequence")
+                    }
+                    i += 2
+                } else {
+                    if d == 34 {
+                        closed = true
+                    }
                     i += 1
                 }
-                i += 1
             }
-            i += 1
+            if !closed {
+                fstr_die(line, qcol, "unterminated string")
+            }
         } else if c == 102 && i + 1 < n && byte_at(fsrc, i + 1) == 34 {
-            i = scan_fstr(i)
+            i = scan_fstr(i, line, fcol + i - fstart)
         } else if c == 123 {
             depth += 1
             i += 1
@@ -81,15 +120,28 @@ fn scan_hole(start: int) -> int {
             i += 1
         }
     }
+    if depth > 0 {
+        fstr_die(line, fcol + start - 1 - fstart,
+            "unterminated f-string hole")
+    }
     return i
 }
 
-fn scan_fstr(start: int) -> int {
+fn scan_fstr(start: int, line: int, fcol: int) -> int {
     let mut i = start + 2
     let n = len(fsrc)
     while i < n {
         let c = byte_at(fsrc, i)
-        if c == 92 {
+        if c == 10 {
+            fstr_die(line, fcol, "unterminated string")
+        } else if c == 92 {
+            if i + 1 >= n || byte_at(fsrc, i + 1) == 10 {
+                fstr_die(line, fcol, "unterminated string")
+            }
+            if !valid_escape(byte_at(fsrc, i + 1)) {
+                fstr_die(line, fcol + i - start,
+                    "invalid escape sequence")
+            }
             i += 2
         } else if c == 34 {
             return i + 1
@@ -98,11 +150,15 @@ fn scan_fstr(start: int) -> int {
         } else if c == 125 && i + 1 < n && byte_at(fsrc, i + 1) == 125 {
             i += 2
         } else if c == 123 {
-            i = scan_hole(i + 1)
+            i = scan_hole(i + 1, line, start, fcol)
+        } else if c == 125 {
+            fstr_die(line, fcol + i - start,
+                "single '}' in f-string")
         } else {
             i += 1
         }
     }
+    fstr_die(line, fcol, "unterminated string")
     return i
 }
 
@@ -151,6 +207,7 @@ fn lex_all(src: string) {
             emit("COMMENT", line, slice(src, start, i))
         } else if is_ident_start(c) {
             let start = i
+            let scol = col
             while i < n && (is_ident_start(byte_at(src, i)) ||
                 is_digit(byte_at(src, i))) {
                 i += 1
@@ -158,7 +215,7 @@ fn lex_all(src: string) {
             }
             let word = slice(src, start, i)
             if word == "f" && i < n && byte_at(src, i) == 34 {
-                let end = scan_fstr(start)
+                let end = scan_fstr(start, line, scol)
                 col += end - i
                 i = end
                 emit("STRING", line, slice(src, start, i))
