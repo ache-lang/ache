@@ -28,7 +28,9 @@
 //   value, as in Python.
 // - A \u0000 escape, a lone surrogate escape, a BOM, invalid UTF-8
 //   and nesting deeper than 512 containers are rejected.
-// - The whole input and output are held in memory.
+// - The whole input and output are held in memory. Children are
+//   fetched by index; json_child keeps a per-parent cursor, so
+//   walking a wide container in order is linear in its width.
 
 let mut pretty_parts = [""]
 
@@ -60,19 +62,20 @@ fn pretty_write(node: int, depth: int) {
     } else {
         push(pretty_parts, "{\n")
     }
-    let mut child = json_first_child(node)
-    while child != -1 {
+    let mut i = 0
+    while i < n {
+        let child = json_child(node, i)
         pretty_indent(depth + 1)
         if kind == 6 {
             push(pretty_parts, json_stringify(json_new_string(json_key(child))))
             push(pretty_parts, ": ")
         }
         pretty_write(child, depth + 1)
-        child = json_next_sibling(child)
-        if child != -1 {
+        if i + 1 < n {
             push(pretty_parts, ",")
         }
         push(pretty_parts, "\n")
+        i += 1
     }
     pretty_indent(depth)
     if kind == 5 {
